@@ -11,7 +11,6 @@ from datetime import datetime, timedelta
 from itertools import accumulate
 import copy
 import shutil
-from os import PathLike
 from pathlib import Path
 from types import NoneType
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, Set
@@ -579,8 +578,8 @@ class TorrentService:
         return False if has_invalid else True
 
 
-def get_infohash_v1(torrent_file_path: Union[str, PathLike]) -> str:
-    return Torrent.from_file(torrent_file_path).info_hash
+def get_infohash_v1_from_content(torrent_content: bytes) -> str:
+    return Torrent.from_string(torrent_content).info_hash
 
 
 def get_infohash_by_magnet_uri(magnet_uri: str):
@@ -612,7 +611,7 @@ class EditTorrentActionBase:
 
 class AddTorrentAction(TorrentActionBase):
     magnet_uri: Optional[str] = None
-    torrent_file_path: Optional[Path] = None
+    torrent_content: Optional[bytes] = None
 
     # 新增其他字段时，需要修改函数DownloaderService._torrents_add中分组的逻辑
     category: Optional[str] = None
@@ -621,26 +620,21 @@ class AddTorrentAction(TorrentActionBase):
     def __init__(
         self,
         magnet_uri: Optional[str] = None,
-        torrent_file_path: Union[str, PathLike, NoneType] = None,
+        torrent_content: Optional[bytes] = None,
         category: Optional[str] = None,
         tags: Optional[List[str]] = None,
     ):
         super().__init__()
         if magnet_uri is None:
-            if torrent_file_path is None:
+            if torrent_content is None:
                 raise AddTorrentActionTypeError(
-                    "must specify one of magnet_uri and torrent_file_path"
+                    "must specify one of magnet_uri and torrent_content"
                 )
             else:
-                torrent_file_path = Path(torrent_file_path)
-                if not torrent_file_path.exists():
-                    raise AddTorrentActionTypeError(
-                        f"torrent file:{torrent_file_path} not exists"
-                    )
-                self.torrent_file_path = torrent_file_path
-        elif torrent_file_path is not None:
+                self.torrent_content = torrent_content
+        elif torrent_content is not None:
             raise AddTorrentActionTypeError(
-                "Cannot specify both magnet_uri and torrent_file_path"
+                "Cannot specify both magnet_uri and torrent_content"
             )
         else:
             self.magnet_uri = magnet_uri
@@ -648,7 +642,7 @@ class AddTorrentAction(TorrentActionBase):
         self.tags = tags or []
 
     def __repr__(self):
-        return f"AddTorrentAction({self.magnet_uri or self.torrent_file_path}, tags={self.tags}, cate={self.category})"
+        return f"AddTorrentAction({self.magnet_uri or '<torrent_content>'}, tags={self.tags}, cate={self.category})"
 
 
 class TagTorrentAction(EditTorrentActionBase):
@@ -842,19 +836,19 @@ class DownloaderService:
             site_name=site_name,
             site_proxy=site_proxy,
         )
-        torrent_file, download_folder, _ = self.download_chain.download_torrent(torrent)
+        torrent_content, download_folder, _ = self.download_chain.download_torrent(torrent)
         # 磁力链接
-        if isinstance(torrent_file, str):
+        if isinstance(torrent_content, str):
             return {
                 "type": "magnet",
-                "magnet_uri": torrent_file,
-                "infohash": get_infohash_by_magnet_uri(torrent_file),
+                "magnet_uri": torrent_content,
+                "infohash": get_infohash_by_magnet_uri(torrent_content),
             }
         # 下载失败
-        if not download_folder:
+        if not torrent_content:
             return {"type": "failed"}
-        infohash = get_infohash_v1(torrent_file)
-        return {"type": "file", "file_path": torrent_file, "infohash": infohash}
+        infohash = get_infohash_v1_from_content(torrent_content)
+        return {"type": "file", "torrent_content": torrent_content, "infohash": infohash}
 
     def get_free_space_on_disk(self) -> int:
         # 磁盘剩余空间，单位bytes
@@ -867,9 +861,9 @@ class DownloaderService:
             group_actions = list(group_actions)
             urls = [action.magnet_uri for action in group_actions if action.magnet_uri]
             torrent_files = [
-                action.torrent_file_path
+                action.torrent_content
                 for action in group_actions
-                if action.torrent_file_path
+                if action.torrent_content
             ]
             add_result = self.downloader.qbc.torrents_add(
                 urls=urls,
@@ -877,7 +871,7 @@ class DownloaderService:
                 category=group_key[0],
                 tags=group_key[1],
             )
-            logger.info(f"add torrents[{urls},{torrent_files}] result:{add_result}")
+            logger.info(f"add torrents[{urls},{len(torrent_files)} files] result:{add_result}")
 
     def _torrents_add_tags(self, torrent_tag_actions: List[TagTorrentAction]):
         tag2torrent_hashes = defaultdict(list)
@@ -2185,14 +2179,10 @@ class BrushService:
                         ],
                     )
                 elif download_result["type"] == "file":
-                    torrent_file_path = download_result["file_path"]
-                    torrent_file_path = Path(torrent_file_path)
-                    if not torrent_file_path.exists():
-                        logger.error(f"种子文件{torrent_file_path}不存在")
-                        continue
-                    torrent_infohash = get_infohash_v1(torrent_file_path)
+                    torrent_content = download_result["torrent_content"]
+                    torrent_infohash = get_infohash_v1_from_content(torrent_content)
                     add_action = AddTorrentAction(
-                        torrent_file_path=torrent_file_path,
+                        torrent_content=torrent_content,
                         category=self.brush4seed_config.managed_cate,
                         tags=[
                             f"{self.brush4seed_config.site_tag_prefix}{brush4seed_site_type}",
@@ -2226,7 +2216,7 @@ class Brush4Seed(_PluginBase):
     plugin_name = "刷流保种"
     plugin_desc = "刷流保种自动化"
     plugin_order = 99
-    plugin_version = "0.1.5"
+    plugin_version = "0.1.6"
     plugin_author = "2017fighting"
     author_url = "https://github.com/2017fighting/MoviePilot-Plugins"
 
