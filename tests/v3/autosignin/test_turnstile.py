@@ -98,8 +98,8 @@ def test_site_result_code_defaults_empty_and_keeps_legacy_shape():
     assert len(legacy) == len(coded) == 5
 
 
-def test_coded_failure_message_is_classified_without_crash():
-    """带 code 的失败文案进入通知分类时不崩，且不被误归为登录失效。"""
+def test_coded_failure_message_is_classified_as_solve_service_error():
+    """带 code 的失败文案归入通知的「解盾服务异常」类别，不被误归为登录失效，也不被丢弃。"""
     from app.plugins.autosignin.notification import build_notification_content
     from app.plugins.autosignin.result import SiteResult, merge_failure_messages
 
@@ -109,4 +109,4 @@ def test_coded_failure_message_is_classified_without_crash():
                                          [SiteResult("测试站", message, False, False, "queue_full")],
                                          1, [1], [1])
     titles = [block.title or "" for block in content.blocks[3:-1]]
-    assert titles == [message.removeprefix("签到失败，")]
+    assert titles == ["解盾服务异常"]
