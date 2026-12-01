@@ -317,3 +317,23 @@ def test_unsupported_shape_is_not_replaced_by_login_fallback(monkeypatch, cloudf
     assert result.message != "登录成功，签到未确认" and not result.completed
     login_result.assert_not_called()
     cloudflare.solve_turnstile.assert_not_called()
+
+
+@pytest.mark.parametrize("use_proxy,resolved,expected", [
+    pytest.param(False, "direct", {"http": None, "https": None}, id="site-direct-overrides-env-proxy"),
+    pytest.param(True, _PROXY, {"http": _PROXY, "https": _PROXY}, id="site-proxy"),
+])
+def test_probe_proxies_follow_resolved_exit_not_environment(monkeypatch, cloudflare, use_proxy, resolved, expected):
+    """站点「不使用代理」时探测与提交必须显式直连，不能被环境代理反转；站点开代理时走解析出的出口。"""
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy:3128")
+    monkeypatch.setenv("HTTP_PROXY", "http://env-proxy:3128")
+    cloudflare.proxy_url = Mock(return_value=resolved)
+    factory = _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM), _response(_SIGNED)])
+
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": use_proxy})
+
+    assert result == SiteResult("测试站", "签到成功", True, True)
+    # 探测 / 提交 / 回读共用的那个 session（第二个 RequestUtils 调用）显式带 proxies；直连时是两个 None 而不是缺省。
+    probe = factory.call_args_list[1].kwargs
+    assert probe["proxies"] == expected

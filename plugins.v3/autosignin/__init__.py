@@ -2098,7 +2098,9 @@ class AutoSignIn(_PluginBase):
         budget = max(cls._TURNSTILE_MIN_BUDGET, int(timeout) + 30)
         deadline = time.monotonic() + budget
         proxy = cloudflare.proxy_url(use_proxy=site_info.get("proxy"), proxies=settings.PROXY)
-        proxies = {"http": proxy, "https": proxy} if proxy and proxy != "direct" else None
+        # 与宿主 cfsolve._requests_proxies 同语义：直连时显式声明两个空代理项，请求库才不会拿 HTTPS_PROXY / HTTP_PROXY 环境变量
+        # 去填，站点「不使用代理」是用户的明确选择，不能被环境代理反转。
+        proxies = {"http": None, "https": None} if proxy == "direct" else {"http": proxy, "https": proxy}
         # 探测与后续提交、回读共用一个 session，UA 必须是解盾身份。
         session = RequestUtils(cookies=site_info.get("cookie"), ua=identity.user_agent, proxies=proxies,
                                use_session=True, timeout=timeout)
