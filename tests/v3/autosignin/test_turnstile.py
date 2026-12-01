@@ -298,3 +298,74 @@ def test_explicit_render_skips_unparseable_call_when_another_is_complete():
     detection = detect_turnstile_shape(page, _PAGE)
     assert detection.code == "" and detection.form.sitekey == _SITEKEY
     assert detection.form.form_action == _SIGNIN_FORM
+
+
+# 解盾服务错误码到用户文案：每个码都有专属文案，不落「Turnstile 解盾失败」兜底；
+# 配置类指向宿主 cfsolve 配置，不可达类写明服务不可达；全部文案不含账号 / 令牌 / 状态码字样。
+_REASON_CASES = [
+    ("not_configured", "请检查宿主 cfsolve 配置"),
+    ("unknown_profile", "请检查宿主 cfsolve 配置"),
+    ("identity_unavailable", "请检查宿主 cfsolve 配置"),
+    ("unauthorized", "请检查宿主 cfsolve"),
+    ("proxy_required", "请检查宿主 cfsolve"),
+    ("invalid_proxy", "请检查宿主 cfsolve"),
+    ("service_unreachable", "解盾服务不可达"),
+    ("proxy_mismatch", "代理"),
+    ("identity_mismatch", "身份"),
+    ("empty_token", "未返回有效结果"),
+    ("confirm_failed", "未确认"),
+    ("queue_full", "繁忙"),
+    ("queue_timeout", "繁忙"),
+    ("shutting_down", "繁忙"),
+    ("unsupported_challenge", "不支持该站构建"),
+    ("unsupported_shape", "该站 Turnstile 形态暂不支持"),
+    ("challenge_page_not_cleared", "Cloudflare 挑战"),
+    ("invalid_request", "请求构造错误"),
+    ("payload_too_large", "版本不匹配"),
+    ("not_found", "版本不匹配"),
+    ("method_not_allowed", "版本不匹配"),
+    ("solve_timeout", "请稍后重试"),
+    ("upstream_unreachable", "请稍后重试"),
+    ("cloudflare_rejected", "请稍后重试"),
+    ("internal_error", "请稍后重试"),
+    ("invalid_response", "请稍后重试"),
+]
+
+
+@pytest.mark.parametrize("code,hint", _REASON_CASES)
+def test_solve_failure_reason_is_specific_per_code(code, hint):
+    """每个已知错误码都有专属文案并命中关键词，不落兜底。"""
+    from app.plugins.autosignin import AutoSignIn
+
+    reason = AutoSignIn._AutoSignIn__turnstile_reason(code)
+    assert hint in reason, reason
+    assert reason != "Turnstile 解盾失败"
+    assert reason.startswith("Turnstile") or reason.startswith("该站") or reason.startswith("签到页")
+
+
+@pytest.mark.parametrize("code,hint", _REASON_CASES)
+def test_solve_failure_reason_hides_credentials_and_status_words(code, hint):
+    """文案不含 unauthorized / token / 429 字样与错误码原文。"""
+    from app.plugins.autosignin import AutoSignIn
+
+    reason = AutoSignIn._AutoSignIn__turnstile_reason(code)
+    lowered = reason.lower()
+    assert "unauthorized" not in lowered and "429" not in lowered
+    assert code not in reason
+    assert "token" not in lowered
+
+
+def test_solve_failure_reason_exhausted_retry_is_distinct_from_single_failure():
+    """重发用尽后的文案与单次失败区分开，用户能看出已经重试过。"""
+    from app.plugins.autosignin import AutoSignIn
+
+    assert AutoSignIn._AutoSignIn__turnstile_reason("queue_full", exhausted=True) != AutoSignIn._AutoSignIn__turnstile_reason("queue_full")
+    assert "重试" in AutoSignIn._AutoSignIn__turnstile_reason("queue_full", exhausted=True)
+
+
+def test_unknown_solve_failure_code_falls_back_to_generic_reason():
+    """契约外的新错误码仍有兜底文案，不会把服务端原文或空串直接给用户。"""
+    from app.plugins.autosignin import AutoSignIn
+
+    assert AutoSignIn._AutoSignIn__turnstile_reason("brand_new_code") == "Turnstile 解盾失败"
+    assert AutoSignIn._AutoSignIn__turnstile_reason("") == "Turnstile 解盾失败"

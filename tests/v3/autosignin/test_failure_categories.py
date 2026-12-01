@@ -96,7 +96,8 @@ def test_login_task_reuses_turnstile_code_from_signin_history(monkeypatch, code,
 
 
 @pytest.mark.parametrize("code", ["queue_full", "queue_timeout", "internal_error", "upstream_unreachable",
-                                 "cloudflare_rejected", "shutting_down", "solve_timeout", "service_unreachable"])
+                                 "cloudflare_rejected", "shutting_down", "solve_timeout", "service_unreachable",
+                                 "invalid_response"])
 def test_transient_turnstile_failures_enter_retry_list(monkeypatch, code):
     """临时故障下一轮 cron 自动重试该站点。"""
     plugin = object.__new__(AutoSignIn)
@@ -108,9 +109,10 @@ def test_transient_turnstile_failures_enter_retry_list(monkeypatch, code):
 
 @pytest.mark.parametrize("code", ["unauthorized", "unknown_profile", "proxy_required", "invalid_proxy",
                                  "invalid_request", "payload_too_large", "not_found", "method_not_allowed",
-                                 "unsupported_challenge", "challenge_page_not_cleared", "not_configured"])
+                                 "unsupported_challenge", "challenge_page_not_cleared", "not_configured",
+                                 "identity_unavailable", "proxy_mismatch", "identity_mismatch"])
 def test_persistent_turnstile_failures_stay_out_of_retry_list(monkeypatch, code):
-    """配置错误与能力不支持每轮重试只会白占线程，不进重试；真实原因仍保留在历史与通知。"""
+    """配置错误、身份 / 出口核对不过与能力不支持每轮重试只会白占线程，不进重试；真实原因仍保留在历史与通知。"""
     plugin = object.__new__(AutoSignIn)
     failure = SiteResult("解盾站", "签到失败，解盾服务配置错误，请检查设置", False, code=code)
     _, saved = _run_signin(plugin, monkeypatch, [SiteResult("成功站", "签到成功", True, True), failure])
@@ -181,11 +183,19 @@ def test_solve_service_notification_hides_code_and_only_logs_it(monkeypatch, cod
     ("not_found", False), ("method_not_allowed", False), ("unsupported_challenge", False),
     ("challenge_page_not_cleared", False), ("not_a_challenge_page", False),
     ("clearance_submit_unknown", False), ("internal_storage_error", False), ("missing_set_cookies", False),
-    ("not_configured", False), ("", False), (None, False),
+    # 插件本地核对失败与老宿主门面的身份不可用：持久类。
+    ("not_configured", False), ("identity_unavailable", False), ("proxy_mismatch", False), ("identity_mismatch", False),
+    ("", False), (None, False),
 ])
 def test_turnstile_failure_codes_split_into_transient_and_persistent(code, expected):
-    """瞬时类按契约的 retryable 判定；配置、能力边界与未知码均为持久类，不进重试。"""
+    """瞬时类只认解盾服务码（契约 retryable 与宿主本地可重试码）；配置、能力边界、本地核对与未知码均为持久类。"""
     assert failure_is_transient(code) is expected
+
+
+def test_solve_failure_transient_only_accepts_string_codes():
+    """入参做 strip，非字符串按空码处理为持久类，不会因异常类型炸掉重试分流。"""
+    assert failure_is_transient("  queue_full  ") is True
+    assert failure_is_transient(0) is False and failure_is_transient(None) is False
 
 
 # 解盾失败的真实文案由 08 票定义；这里故意用最坏文案验证优先级：登录失效规则会抢先匹配

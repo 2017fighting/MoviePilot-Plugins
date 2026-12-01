@@ -28,23 +28,44 @@ def _response(text="", status=200, url=None):
                            cookies=SimpleNamespace(get_dict=lambda: {"c_lang": "en"}))
 
 
-def _solved(token="tok-1", ok=True, code="", retryable=False, retry_with="none", user_agent=_UA):
+# 服务回显的脱敏出口：与 _PROXY 去掉凭据后的 host:port 一致。
+_PROXY_HOST = "http://proxy.example:8080"
+
+
+def _solved(token="tok-1", ok=True, code="", retryable=False, retry_with="none", user_agent=_UA,
+            proxy_host=_PROXY_HOST):
     """按宿主门面的 CfSolveResult 形状构造解盾结果。"""
     return SimpleNamespace(ok=ok, code=code, retryable=retryable, retry_with=retry_with,
-                           request_id="req-1", proxy_host="http://proxy.example:8080", user_agent=user_agent,
+                           request_id="req-1", proxy_host=proxy_host, user_agent=user_agent,
                            turnstile=SimpleNamespace(token=token, response_field_name="cf-turnstile-response"))
+
+
+def _identity_result(ok=True, code="", retryable=False, user_agent=_UA):
+    """按宿主门面 query_identity() 的 CfSolveResult 形状构造身份查询结果。"""
+    return SimpleNamespace(ok=ok, code=code, retryable=retryable, user_agent=user_agent if ok else "")
 
 
 @pytest.fixture
 def cloudflare(monkeypatch):
-    """注入最小 app.sdk.cloudflare 假门面，四个函数均为 Mock，由用例决定返回形状。"""
+    """注入最小 app.sdk.cloudflare 假门面，五个函数均为 Mock，由用例决定返回形状。
+
+    默认让 identity() 与 query_identity() 对同一份身份结果达成一致，用例按需只改 query_identity。
+    """
     facade = ModuleType("app.sdk.cloudflare")
-    facade.identity = Mock(return_value=SimpleNamespace(profile="chrome-158-windows", user_agent=_UA))
+    identity = SimpleNamespace(profile="chrome-158-windows", user_agent=_UA)
+    facade.identity = Mock(return_value=identity)
+    facade.query_identity = Mock(return_value=_identity_result())
     facade.proxy_url = Mock(return_value=_PROXY)
     facade.solve_turnstile = Mock(return_value=_solved())
     facade.solve_clearance = Mock()
     monkeypatch.setitem(sys.modules, "app.sdk.cloudflare", facade)
     return facade
+
+
+def _unavailable_identity(cloudflare, code, retryable):
+    """宿主未配置或不可达：identity() 折叠成 None，带码入口给出具体原因。"""
+    cloudflare.identity = Mock(return_value=None)
+    cloudflare.query_identity = Mock(return_value=_identity_result(ok=False, code=code, retryable=retryable))
 
 
 def _requests(monkeypatch, pages, posts=None):
@@ -130,15 +151,59 @@ def test_solve_failure_is_visible_with_code(monkeypatch, cloudflare):
     factory.return_value.post_res.assert_not_called()
 
 
-def test_missing_identity_reports_configuration(monkeypatch, cloudflare):
-    """宿主未配置 cfsolve 时直接报配置问题，不发探测、不提交。"""
+@pytest.mark.parametrize("code,retryable,hint", [
+    pytest.param("not_configured", True, "请检查宿主 cfsolve 配置", id="not-configured"),
+    pytest.param("unknown_profile", False, "请检查宿主 cfsolve 配置", id="unknown-profile"),
+    pytest.param("service_unreachable", True, "解盾服务不可达", id="service-unreachable"),
+])
+def test_identity_failure_keeps_code_and_specific_reason(monkeypatch, cloudflare, code, retryable, hint):
+    """身份查询失败时用带码入口取回错误码：不发探测、不提交，文案说明是配置问题还是服务不可达。"""
+    _unavailable_identity(cloudflare, code, retryable)
+    factory = _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM)])
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+    assert not result.completed and result.code == code
+    assert "签到失败，" in result.message and hint in result.message
+    assert all(word not in result.message.lower() for word in ("unauthorized", "token", "429", code))
+    cloudflare.query_identity.assert_called_once()
+    cloudflare.solve_turnstile.assert_not_called()
+    # 不建 session：身份都没有就不发探测。
+    assert factory.call_count == 1
+    factory.return_value.post_res.assert_not_called()
+
+
+def test_identity_failure_without_coded_facade_reports_configuration(monkeypatch, cloudflare):
+    """老宿主门面没有 query_identity 时退回按配置问题报告，仍带 code 以跳过登录回退。"""
+    del cloudflare.query_identity
     cloudflare.identity = Mock(return_value=None)
     factory = _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM)])
     result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
                                                   "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
-    assert not result.completed and "cfsolve" in result.message
-    cloudflare.solve_turnstile.assert_not_called()
-    factory.return_value.post_res.assert_not_called()
+    assert not result.completed and result.code == "identity_unavailable"
+    assert "请检查宿主 cfsolve 配置" in result.message
+    assert factory.call_count == 1
+
+
+def test_identity_failure_is_not_replaced_by_login_fallback(monkeypatch, cloudflare):
+    """经 signin_site 入口：身份查询失败的失败带 code，跳过登录回退，不会被盖成「登录成功，签到未确认」。"""
+    _unavailable_identity(cloudflare, "not_configured", True)
+    monkeypatch.setattr("app.plugins.autosignin.RequestUtils", Mock(return_value=SimpleNamespace(
+        get_res=Mock(return_value=_response(_LOGIN + _FORM)), post_res=Mock(), update_cookies=Mock(), close=Mock())))
+    monkeypatch.setattr("app.plugins.autosignin.settings", SimpleNamespace(PROXY={}, PROXY_SERVER={}))
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", Mock())
+    monkeypatch.setattr(AutoSignIn, "_with_site_ua", lambda self, site: site)
+    plugin = object.__new__(AutoSignIn)
+    monkeypatch.setattr(plugin, "_AutoSignIn__build_class", Mock(return_value=None))
+    monkeypatch.setattr(plugin, "_api_login_preferred", Mock(return_value=False))
+    login_result = Mock(return_value=SiteResult("测试站", "登录成功", True, True))
+    monkeypatch.setattr(plugin, "_login_result", login_result)
+
+    result = plugin.signin_site({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                 "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+
+    assert result.code == "not_configured" and "请检查宿主 cfsolve 配置" in result.message
+    assert result.message != "登录成功，签到未确认" and not result.completed
+    login_result.assert_not_called()
 
 
 def test_render_mode_reports_browser_emulation_cannot_submit(monkeypatch, cloudflare):
@@ -328,6 +393,8 @@ def test_probe_proxies_follow_resolved_exit_not_environment(monkeypatch, cloudfl
     monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy:3128")
     monkeypatch.setenv("HTTP_PROXY", "http://env-proxy:3128")
     cloudflare.proxy_url = Mock(return_value=resolved)
+    # 解盾服务按同一出口回显（脱敏），出口核对（见 test_solve_result_proxy_host_*）不干扰本用例。
+    cloudflare.solve_turnstile = Mock(return_value=_solved(proxy_host="direct" if resolved == "direct" else _PROXY_HOST))
     factory = _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM), _response(_SIGNED)])
 
     result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
@@ -337,3 +404,101 @@ def test_probe_proxies_follow_resolved_exit_not_environment(monkeypatch, cloudfl
     # 探测 / 提交 / 回读共用的那个 session（第二个 RequestUtils 调用）显式带 proxies；直连时是两个 None 而不是缺省。
     probe = factory.call_args_list[1].kwargs
     assert probe["proxies"] == expected
+
+
+@pytest.mark.parametrize("code,retryable,expected_retry,expected_category", [
+    pytest.param("not_configured", True, [], "解盾服务异常", id="not-configured-is-persistent"),
+    pytest.param("service_unreachable", True, [1], "解盾服务异常", id="service-unreachable-is-transient"),
+])
+def test_identity_failure_enters_notification_and_retry_by_class(monkeypatch, cloudflare, code, retryable,
+                                                                  expected_retry, expected_category):
+    """身份查询失败走完整任务流：通知归「解盾服务异常」，配置类不进重试，不可达进重试。"""
+    from datetime import datetime
+
+    from app.plugins.autosignin.notification import build_notification_content
+
+    _unavailable_identity(cloudflare, code, retryable)
+    monkeypatch.setattr("app.plugins.autosignin.RequestUtils", Mock(return_value=SimpleNamespace(
+        get_res=Mock(return_value=_response(_LOGIN + _FORM)), post_res=Mock(), update_cookies=Mock(), close=Mock())))
+    monkeypatch.setattr("app.plugins.autosignin.settings", SimpleNamespace(PROXY={}, PROXY_SERVER={}))
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", Mock())
+    monkeypatch.setattr(AutoSignIn, "_with_site_ua", lambda self, site: site)
+    plugin = object.__new__(AutoSignIn)
+    monkeypatch.setattr(plugin, "_AutoSignIn__build_class", Mock(return_value=None))
+    monkeypatch.setattr(plugin, "_api_login_preferred", Mock(return_value=False))
+    monkeypatch.setattr(plugin, "_login_result", Mock(return_value=SiteResult("测试站", "登录成功", True, True)))
+    failure = plugin.signin_site({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+    assert failure.code == code
+
+    # 用该真实结果驱动任务入口，核对重试列表与通知类别。
+    plugin._notify, plugin._rich_notify, plugin._clean, plugin._auto_cf, plugin._queue_cnt = True, True, False, 0, 1
+    plugin._retry_keyword = "错误|失败"
+    for method in ("post_message", "save_data", "update_config", "_clean_history"):
+        monkeypatch.setattr(plugin, method, Mock())
+    monkeypatch.setattr(plugin, "get_data", Mock(return_value=None))
+    monkeypatch.setattr(plugin, "_AutoSignIn__custom_sites", Mock(return_value=[]))
+    plugin.eventmanager = SimpleNamespace(send_event=Mock())
+    monkeypatch.setattr("app.plugins.autosignin.SitesHelper", lambda: SimpleNamespace(get_indexers=lambda: [{"id": 1, "name": "测试站"}]))
+    monkeypatch.setattr(plugin, "signin_site", Mock(return_value=failure))
+
+    plugin._AutoSignIn__do(datetime(2026, 12, 1), "签到", [1])
+
+    saved = next(call.kwargs["value"] for call in plugin.save_data.call_args_list if call.kwargs.get("key") == "签到-2026-12-01")
+    assert saved["retry"] == expected_retry
+    assert saved["results"]["1"]["code"] == code
+    rich = plugin.post_message.call_args.kwargs["rich_content"]
+    assert [(block.title, block.text) for block in rich.blocks[3:-1]] == [(expected_category, "测试站" + (" ↻" if expected_retry else ""))]
+
+
+@pytest.mark.parametrize("proxy_host,expected_code,submits", [
+    pytest.param("http://proxy.example:8080", "", True, id="matches-without-credentials"),
+    pytest.param("", "", True, id="empty-on-old-service-passes"),
+    pytest.param("http://other-proxy:8080", "proxy_mismatch", False, id="different-host"),
+    pytest.param("http://proxy.example:8443", "proxy_mismatch", False, id="different-port"),
+    pytest.param("direct", "proxy_mismatch", False, id="service-went-direct"),
+])
+def test_solve_result_proxy_host_is_checked_against_resolved_proxy(monkeypatch, cloudflare, proxy_host, expected_code,
+                                                                    submits):
+    """解盾回显的出口必须与本次解析出的代理（去凭据）一致，否则丢弃 token 不提交；老版服务不回显时放行。"""
+    cloudflare.solve_turnstile = Mock(return_value=_solved(proxy_host=proxy_host))
+    factory = _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM), _response(_SIGNED)])
+
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": True})
+
+    assert result.code == expected_code
+    assert factory.return_value.post_res.call_count == (1 if submits else 0)
+    if submits:
+        assert result == SiteResult("测试站", "签到成功", True, True)
+    else:
+        assert not result.completed and "代理" in result.message and "proxy_mismatch" not in result.message
+
+
+def test_direct_site_accepts_direct_echo_and_rejects_proxy_echo(monkeypatch, cloudflare):
+    """站点直连时解盾回显 direct 才算出口一致；回显了代理说明服务没按直连走，丢弃 token。"""
+    cloudflare.proxy_url = Mock(return_value="direct")
+    cloudflare.solve_turnstile = Mock(return_value=_solved(proxy_host="http://proxy.example:8080"))
+    factory = _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM)])
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+    assert result.code == "proxy_mismatch" and not result.completed
+    factory.return_value.post_res.assert_not_called()
+
+    cloudflare.solve_turnstile = Mock(return_value=_solved(proxy_host="direct"))
+    factory = _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM), _response(_SIGNED)])
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+    assert result == SiteResult("测试站", "签到成功", True, True)
+    assert factory.return_value.post_res.call_count == 1
+
+
+def test_proxy_mismatch_is_persistent_and_goes_to_solve_service_category():
+    """出口不一致是持久类：不进重试；通知归「解盾服务异常」。重试列表的真实分流由 test_failure_categories 覆盖。"""
+    from app.plugins.autosignin.notification import build_notification_content
+    from app.plugins.autosignin.result import failure_is_transient
+
+    assert failure_is_transient("proxy_mismatch") is False
+    failure = SiteResult("测试站", "签到失败，Turnstile 解盾出口与本次请求的代理不一致，已丢弃解盾结果", False, code="proxy_mismatch")
+    content = build_notification_content("2026-12-01", "签到", [failure], 1, [], [1])
+    assert [(block.title, block.text) for block in content.blocks[3:-1]] == [("解盾服务异常", "测试站")]

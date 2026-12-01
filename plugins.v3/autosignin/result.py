@@ -25,7 +25,8 @@ CHALLENGE_BODY_MARKERS = (
 
 # cfsolve 服务声明 retryable=true 的错误码（契约 §10）：原样重发有可能成功。
 # 宿主门面在服务不可达、响应非 JSON 时本地生成的可重试码同样属于瞬时类。
-# 其余码（配置错误、未配置、能力边界、需要改配置才能通过）一律视为持久类，不进重试。
+# 其余码（配置错误、未配置、能力边界、需要改配置才能通过）一律视为持久类，不进重试；
+# 老宿主门面分不清未配置与不可达时的 identity_unavailable，以及插件本地核对不过的 proxy_mismatch / identity_mismatch，也归持久类。
 TRANSIENT_CODES = frozenset({
     "queue_full", "queue_timeout", "internal_error", "upstream_unreachable",
     "cloudflare_rejected", "shutting_down", "solve_timeout",
