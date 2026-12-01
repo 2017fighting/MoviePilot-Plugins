@@ -1,7 +1,7 @@
 """签到结果及页面证据校验，禁止用登录状态或缺失按钮推断签到完成。"""
 
 import re
-from typing import Dict, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import urljoin
 
 from app.adapters.network.cloudflare import under_challenge
@@ -50,15 +50,15 @@ class SiteResult(NamedTuple):
 
 
 class TurnstileForm(NamedTuple):
-    """签到表单内 Turnstile 容器的表单描述，字段取值均来自容器属性与所在表单。"""
+    """签到表单内 Turnstile 的表单描述：容器型取容器属性，脚本显式渲染型取渲染调用的字面量。"""
 
     # 表单提交地址，按页面地址补全为绝对地址。
     form_action: str
-    # 容器 data-sitekey，调用解盾服务时必须显式传入。
+    # sitekey，调用解盾服务时必须显式传入。
     sitekey: str
-    # 容器 data-action，未声明为空串。
+    # Turnstile action，未声明为空串。
     action: str
-    # 容器 data-cdata，未声明为空串。
+    # Turnstile cData，未声明为空串。
     cdata: str
     # 提交表单时放 token 的字段名。
     response_field: str
@@ -66,56 +66,373 @@ class TurnstileForm(NamedTuple):
     hidden_inputs: Dict[str, str]
 
 
+class TurnstileDetection(NamedTuple):
+    """
+    页面 Turnstile 的检测结果：form 非空表示形态受支持且已描述出签到表单；
+    form 为空且 code 非空表示有 Turnstile 但该站形态不支持，reason 是给用户看的原因。
+    """
+
+    form: Optional[TurnstileForm]
+    # 不支持形态的错误码，形如 unsupported_shape；支持时为空串。
+    code: str = ""
+    # 不支持的原因（用户可见文案片段）；支持时为空串。
+    reason: str = ""
+
+
 # Cloudflare Turnstile 组件缺省生成的响应字段名。
 TURNSTILE_DEFAULT_RESPONSE_FIELD = "cf-turnstile-response"
+# 有 Turnstile 但该站形态不支持的错误码：持久类，不进重试也不做登录回退。
+TURNSTILE_UNSUPPORTED_CODE = "unsupported_shape"
+_UNSUPPORTED_PREFIX = "该站形态暂不支持："
+_HIDDEN_INPUT_DISABLED_REASON = "Turnstile 未生成隐藏字段"
+_DYNAMIC_SITEKEY_REASON = "sitekey 由站点脚本动态下发"
+
+# 容器型：签到 form 内带 data-sitekey 的 .cf-turnstile。
+_TURNSTILE_WIDGET_XPATH = ".//*[contains(concat(' ', normalize-space(@class), ' '), ' cf-turnstile ')]"
+_PASSWORD_INPUT_XPATH = ".//input[translate(@type, 'PASSWORD', 'password')='password']"
+_HIDDEN_TURNSTILE_INPUT_XPATH = (".//input[@type='hidden' and "
+                                 "contains(translate(@name, 'TURNSTILE', 'turnstile'), 'turnstile')]/@name")
+
+# 站点自建 gate：脚本先向含 sitekey / gate / captcha / turnstile 的接口取值，再渲染 Turnstile。
+# 只认页面脚本里的请求调用与其 URL 字面量，不碰 <script src> 与普通链接。
+_GATE_REQUEST = re.compile(
+    r"(?:\bfetch\s*\(\s*|\$\.(?:get|post|getJSON)\s*\(\s*|\$\.ajax\s*\(\s*\{\s*url\s*:\s*"
+    r"|\b(?:axios|request)(?:\.(?:get|post))?\s*\(\s*|\b\w+\s*\.\s*open\s*\(\s*['\"](?:GET|POST)['\"]\s*,\s*)"
+    r"(?P<quote>['\"`])(?P<url>[^'\"`]*(?:sitekey|site-key|gate|captcha|turnstile)[^'\"`]*)(?P=quote)",
+    re.IGNORECASE | re.DOTALL,
+)
+# 显式渲染调用入口：turnstile.render( / turnstile.renderExplicit(；参数由 _split_call_args 按括号深度切分。
+_RENDER_CALL_HEAD = re.compile(r"\bturnstile\s*\.\s*render(?:Explicit)?\s*\(", re.IGNORECASE)
+_JS_STRING = r"(?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`(?:[^`\\]|\\.)*`)"
+_JS_STRING_RE = re.compile(_JS_STRING, re.DOTALL)
+# 顶层键：带引号的键或裸标识符。
+_RENDER_KEY_RE = re.compile(r"(?:(?P<q>['\"])(?P<quoted>[^'\"]+)(?P=q)|(?P<bare>[A-Za-z_$][\w$]*))\s*:\s*", re.DOTALL)
+_RENDER_TARGET_BY_ID_RE = re.compile(
+    r"document\s*\.\s*(?:getElementById|querySelector)\s*\(\s*(['\"])(?P<id>[^'\"]+)\1\s*\)\s*$", re.DOTALL)
 
 
-def find_turnstile_form(source: str, page_url: Optional[str] = None) -> Optional[TurnstileForm]:
+def _unquote_js_string(raw: str) -> str:
+    """去掉 JS 字符串字面量的引号，并还原常见转义。"""
+    body = raw[1:-1]
+    return re.sub(r"\\(['\"`\\])", r"\1", body)
+
+
+def _parse_render_params(literal: Optional[str]) -> Optional[Dict[str, str]]:
     """
-    定位签到表单内的 Turnstile 容器（容器型），返回表单描述；没有则返回 None。
+    解析 turnstile.render 的对象字面量，返回顶层键到字符串值的映射。
 
-    候选表单是含有带 data-sitekey 的 .cf-turnstile 后代的 form。多个候选时优先 action 或 id 含
-    attendance 的签到表单，其次排除带密码框的登录表单，最后取第一个。响应字段名依次读容器的
-    data-response-field-name、表单内名字含 turnstile 的隐藏字段、组件缺省名。
+    只取字符串字面量与 true / false；嵌套对象、数组、函数与变量取不到值时记为空串（键仍存在）。
+    参数不是对象字面量（变量、函数调用、拼接）或解析失败时返回 None。
+    """
+    text = (literal or "").strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    body = text[1:-1]
+    values: Dict[str, str] = {}
+    index, length = 0, len(body)
+    while index < length:
+        while index < length and body[index] in " \t\r\n,":
+            index += 1
+        if index >= length:
+            break
+        key_match = _RENDER_KEY_RE.match(body, index)
+        if not key_match:
+            return None
+        key = key_match.group("quoted") if key_match.group("quoted") is not None else key_match.group("bare")
+        index = key_match.end()
+        string_match = _JS_STRING_RE.match(body, index)
+        if string_match:
+            values[key] = _unquote_js_string(string_match.group(0))
+            index = string_match.end()
+        elif re.match(r"true\b", body[index:], re.IGNORECASE):
+            values[key], index = "true", index + 4
+        elif re.match(r"false\b", body[index:], re.IGNORECASE):
+            values[key], index = "false", index + 5
+        elif index < length and body[index] in "{[":
+            # 嵌套对象 / 数组：顶层键保留，值取不到；嵌套对象里的字符串子键以「键.子键」暴露（如 responseField.name）。
+            nested_end = _skip_nested(body, index, "{[", "}]")
+            nested = _parse_render_params(body[index:nested_end]) if body[index] == "{" else None
+            values[key] = ""
+            for sub_key, sub_value in (nested or {}).items():
+                if sub_value:
+                    values[f"{key}.{sub_key}"] = sub_value
+            index = nested_end
+        elif index < length and (body[index] == "(" or re.match(r"function\b", body[index:], re.IGNORECASE)
+                                 or re.match(r"[A-Za-z_$][\w$]*\s*=>", body[index:])):
+            # 函数值：跳到函数体或括号结束，值取不到。
+            values[key], index = "", _skip_function(body, index)
+        else:
+            # 变量、函数调用、拼接等：取不到字面量，但解析继续，由调用方按缺键处理。
+            end = re.search(r"[,}]", body[index:])
+            values[key], index = "", index + (end.start() if end else len(body) - index)
+        if index < length and body[index] not in ",}":
+            return None
+    return values
+
+
+def _skip_nested(body: str, index: int, opens: str, closes: str) -> int:
+    """跳过从 index 开始的嵌套对象 / 数组 / 括号组，返回结束位置。"""
+    depth = 0
+    while index < len(body):
+        char = body[index]
+        string_match = _JS_STRING_RE.match(body, index) if char in "'\"`" else None
+        if string_match:
+            index = string_match.end()
+            continue
+        if char in opens:
+            depth += 1
+        elif char in closes:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return index
+
+
+def _skip_function(body: str, index: int) -> int:
+    """跳过函数表达式（function (...) {...}、箭头函数、或以左括号开头的立即调用），值取不到；返回结束位置。"""
+    keyword = re.match(r"function\b\s*(?:[A-Za-z_$][\w$]*)?\s*", body[index:], re.IGNORECASE)
+    if keyword:
+        index += keyword.end()
+    elif body[index] == "(":
+        pass
+    else:
+        # 箭头函数的参数可能是单个标识符：t => ...
+        single = re.match(r"[A-Za-z_$][\w$]*\s*", body[index:])
+        if not single:
+            return index
+        index += single.end()
+    if index < len(body) and body[index] == "(":
+        index = _skip_nested(body, index, "(", ")")
+    arrow = re.match(r"\s*=>\s*", body[index:])
+    if arrow:
+        index += arrow.end()
+    index += len(body[index:]) - len(body[index:].lstrip())
+    if index < len(body) and body[index] == "{":
+        return _skip_nested(body, index, "{", "}")
+    if index < len(body) and body[index] == "(":
+        return _skip_nested(body, index, "(", ")")
+    # 表达式体（如 t => t.id）：到顶层逗号或结尾。
+    end = re.search(r"[,}]", body[index:])
+    return index + (end.start() if end else len(body) - index)
+
+
+def _split_call_args(source: str, open_index: int) -> Optional[List[str]]:
+    """
+    按括号深度切分一次 JS 调用的顶层参数，open_index 指向左括号；字符串与注释不参与计数。
+
+    只在圆括号深度为 1 且不在花括号 / 方括号内时按逗号切分，所以对象字面量里的逗号不会被拆开。
+    返回各参数原文列表（已 strip）；括号不配对或注释未闭合时返回 None。
+    """
+    args, buffer = [], []
+    depth, braces, index, length = 1, 0, open_index + 1, len(source)
+    while index < length:
+        char = source[index]
+        string_match = _JS_STRING_RE.match(source, index) if char in "'\"`" else None
+        if string_match:
+            buffer.append(string_match.group(0))
+            index = string_match.end()
+            continue
+        if source.startswith("//", index):
+            # 旧式页面用 <!-- ... //--> 包裹脚本，行注释只认到行尾。
+            end = source.find("\n", index)
+            if end == -1:
+                break
+            index = end
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            if end == -1:
+                return None
+            index = end + 2
+            continue
+        if char in "{[":
+            braces += 1
+        elif char in "}]":
+            braces -= 1
+            if braces < 0:
+                return None
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                args.append("".join(buffer).strip())
+                return args if braces == 0 else None
+        elif char == "," and depth == 1 and braces == 0:
+            args.append("".join(buffer).strip())
+            buffer = []
+            index += 1
+            continue
+        buffer.append(char)
+        index += 1
+    return None
+
+
+def _render_calls(scripts: str) -> List[Tuple[str, Optional[Dict[str, str]]]]:
+    """
+    取页面脚本里全部显式渲染调用：(渲染目标原文, 解析出的参数或 None)。
+
+    调用本身括号不配对（页面脚本被截断或写坏）时记为 ("", None)，由调用方报参数不可解析。
+    """
+    calls: List[Tuple[str, Optional[Dict[str, str]]]] = []
+    for head in _RENDER_CALL_HEAD.finditer(scripts or ""):
+        args = _split_call_args(scripts, head.end() - 1)
+        if args is None:
+            calls.append(("", None))
+            continue
+        params = args[1] if len(args) > 1 else ""
+        calls.append((args[0], _parse_render_params(params)))
+    return calls
+
+
+def _render_target_id(target: str) -> Optional[str]:
+    """把渲染目标规整为元素 id：支持 '#id'、'id' 字符串与 document.getElementById('id')。"""
+    target = (target or "").strip()
+    by_id = _RENDER_TARGET_BY_ID_RE.match(target)
+    if by_id:
+        target = by_id.group("id")
+    else:
+        string_match = _JS_STRING_RE.match(target)
+        if not string_match or string_match.end() != len(target):
+            return None
+        target = _unquote_js_string(string_match.group(0))
+    target = target.strip()
+    if target.startswith("#"):
+        target = target[1:]
+    return target or None
+
+
+def _pick_signin_form(candidates: List[Any], allow_login_fallback: bool = True) -> Optional[Any]:
+    """
+    多个候选表单时优先 action 或 id 含 attendance 的签到表单，其次排除带密码框的登录表单，最后取第一个。
+
+    容器型沿用既有行为（只剩登录框也可取它）；显式渲染型没有表单内容器可依赖，只剩登录框时视为未定位到。
+    """
+    if not candidates:
+        return None
+    signin = [form for form in candidates
+              if "attendance" in f"{form.get('action') or ''} {form.get('id') or ''}".lower()]
+    if signin:
+        return signin[0]
+    non_login = [form for form in candidates if not form.xpath(_PASSWORD_INPUT_XPATH)]
+    if non_login:
+        return non_login[0]
+    return candidates[0] if allow_login_fallback else None
+
+
+def _response_field_of(declared: str, form) -> str:
+    """响应字段名三级回退：data-response-field-name → 表单内名字含 turnstile 的隐藏字段 → 组件缺省名。"""
+    declared = (declared or "").strip()
+    if not declared:
+        named = form.xpath(_HIDDEN_TURNSTILE_INPUT_XPATH)
+        declared = (named[0] or "").strip() if named else ""
+    return declared or TURNSTILE_DEFAULT_RESPONSE_FIELD
+
+
+def _turnstile_form(form, page_url: Optional[str], sitekey: str, action: str, cdata: str,
+                    response_field: str) -> TurnstileForm:
+    """按容器属性或渲染参数组装表单描述，表单地址按页面地址补全，隐藏字段原样带上。"""
+    action_url = form.get("action") or ""
+    hidden_inputs = {node.get("name"): node.get("value") or ""
+                     for node in form.xpath(".//input[@type='hidden' and @name]")}
+    return TurnstileForm(
+        form_action=urljoin(page_url, action_url) if page_url else action_url,
+        sitekey=sitekey,
+        action=action,
+        cdata=cdata,
+        response_field=response_field,
+        hidden_inputs=hidden_inputs,
+    )
+
+
+def _unsupported(reason: str) -> TurnstileDetection:
+    """有 Turnstile 但形态不支持：code 固定，文案以「该站形态暂不支持：」开头。"""
+    return TurnstileDetection(None, TURNSTILE_UNSUPPORTED_CODE, _UNSUPPORTED_PREFIX + reason)
+
+
+def detect_turnstile_shape(source: str, page_url: Optional[str] = None) -> Optional[TurnstileDetection]:
+    """
+    识别页面里的 Turnstile 形态；没有 Turnstile 时返回 None，流程照旧。
+
+    - 容器型（支持）：签到 form 内带 data-sitekey 的 .cf-turnstile 容器，优先级最高，页面别处的脚本不参与。
+      容器 data-response-field="false"（站点关掉了生成 hidden input）→ 不支持。
+    - 站点自建 gate 型（不支持）：脚本先向含 sitekey / gate / captcha / turnstile 的接口取值再渲染，
+      sitekey 不是页面里的字面量 → 直接报不支持，不浪费一次解盾。
+    - 脚本显式渲染型（支持）：页面无可用容器，但有 turnstile.render(target, {...}) / renderExplicit 调用，
+      sitekey / action / cData / response-field-name 从对象字面量取；表单取渲染目标所在 form，
+      目标不在 form 内时退回「含签到关键字的 form」规则。缺 sitekey 或参数不是可解析的字面量 → 不支持。
     """
     if not source:
         return None
     document = etree.HTML(source)
     if document is None:
         return None
-    candidates = [form for form in document.xpath("//form")
-                  if form.xpath(".//*[contains(concat(' ', normalize-space(@class), ' '), ' cf-turnstile ')]")]
-    signin_forms = [form for form in candidates
-                    if "attendance" in f"{form.get('action') or ''} {form.get('id') or ''}".lower()]
-    if signin_forms:
-        candidates = signin_forms
-    else:
-        non_login = [form for form in candidates
-                     if not form.xpath(".//input[translate(@type, 'PASSWORD', 'password')='password']")]
-        if non_login:
-            candidates = non_login
-    for form in candidates:
-        for widget in form.xpath(
-                ".//*[contains(concat(' ', normalize-space(@class), ' '), ' cf-turnstile ')]"):
-            sitekey = (widget.get("data-sitekey") or "").strip()
-            if not sitekey:
-                continue
-            hidden_inputs = {}
-            for node in form.xpath(".//input[@type='hidden' and @name]"):
-                hidden_inputs[node.get("name")] = node.get("value") or ""
-            response_field = (widget.get("data-response-field-name") or "").strip()
-            if not response_field:
-                named = form.xpath(".//input[@type='hidden' and contains(translate(@name, 'TURNSTILE', 'turnstile'), 'turnstile')]/@name")
-                response_field = (named[0] or "").strip() if named else ""
-            return TurnstileForm(
-                form_action=urljoin(page_url, form.get("action") or "") if page_url else (form.get("action") or ""),
-                sitekey=sitekey,
-                action=(widget.get("data-action") or "").strip(),
-                cdata=(widget.get("data-cdata") or "").strip(),
-                response_field=response_field or TURNSTILE_DEFAULT_RESPONSE_FIELD,
-                hidden_inputs=hidden_inputs,
-            )
-    return None
+    widgets = [widget for widget in document.xpath(_TURNSTILE_WIDGET_XPATH)
+               if (widget.get("data-sitekey") or "").strip() and widget.xpath("ancestor::form[1]")]
+    if widgets:
+        # 与容器型既有规则一致：先选签到表单（attendance 关键字优先，再排除登录框），再取其内第一个带 sitekey 的容器。
+        form = _pick_signin_form(list(dict.fromkeys(widget.xpath("ancestor::form[1]")[0] for widget in widgets)))
+        widget = next(widget for widget in widgets if widget.xpath("ancestor::form[1]")[0] == form)
+        if (widget.get("data-response-field") or "").strip().lower() == "false":
+            return _unsupported(_HIDDEN_INPUT_DISABLED_REASON)
+        return TurnstileDetection(_turnstile_form(
+            form, page_url,
+            (widget.get("data-sitekey") or "").strip(),
+            (widget.get("data-action") or "").strip(),
+            (widget.get("data-cdata") or "").strip(),
+            _response_field_of(widget.get("data-response-field-name"), form),
+        ))
+    scripts = "\n".join(document.xpath("//script[not(@src)]/text()"))
+    if _GATE_REQUEST.search(scripts):
+        return _unsupported(_DYNAMIC_SITEKEY_REASON)
+    calls = _render_calls(scripts)
+    if not calls:
+        return None
+    # 先把每个渲染调用落成候选表单（渲染目标所在 form，否则退回「含签到关键字的 form」规则），再按既有规则选签到表单，
+    # 页面同时渲染登录框与签到框时才不会拿错；全部候选都取不到 sitekey / 不可解析时按第一个调用报不支持。
+    forms = document.xpath("//form")
+    fallback = _pick_signin_form(forms, allow_login_fallback=False)
+    candidates: List[Tuple[Any, Dict[str, str]]] = []
+    unsupported: Optional[str] = None
+    for target, values in calls:
+        if values is None:
+            unsupported = unsupported or "turnstile.render 的参数不是可解析的对象字面量"
+            continue
+        if not (values.get("sitekey") or "").strip():
+            unsupported = unsupported or "turnstile.render 的字面量里取不到 sitekey"
+            continue
+        target_id = _render_target_id(target)
+        nodes = document.xpath("//*[@id=$id]", id=target_id) if target_id else []
+        form = nodes[0].xpath("ancestor::form[1]") if nodes else []
+        form = form or ([fallback] if fallback is not None else [])
+        if not form:
+            unsupported = unsupported or "未定位到签到表单"
+            continue
+        if (values.get("response-field") or "").strip().lower() == "false":
+            return _unsupported(_HIDDEN_INPUT_DISABLED_REASON)
+        candidates.append((form[0], values))
+    if not candidates:
+        return _unsupported(unsupported or "turnstile.render 的字面量里取不到 sitekey")
+    form, values = next((form, values) for form, values in candidates
+                        if form == _pick_signin_form([form for form, _ in candidates]))
+    return TurnstileDetection(_turnstile_form(
+        form, page_url,
+        values["sitekey"].strip(),
+        (values.get("action") or "").strip(),
+        (values.get("cdata") or values.get("cData") or "").strip(),
+        _response_field_of(values.get("response-field-name") or values.get("responseField.name"), form),
+    ))
+
+
+def find_turnstile_form(source: str, page_url: Optional[str] = None) -> Optional[TurnstileForm]:
+    """
+    定位签到表单内的 Turnstile（容器型或脚本显式渲染型），返回表单描述；没有或不支持的形态返回 None。
+
+    需要区分「没有 Turnstile」与「有 Turnstile 但形态不支持」时用 detect_turnstile_shape。
+    """
+    detection = detect_turnstile_shape(source, page_url)
+    return detection.form if detection else None
 
 def failure_is_transient(code: str) -> bool:
     """按解盾服务的错误码判定失败是否为瞬时类：瞬时类进重试，持久类（配置错误、能力不支持）不进。"""

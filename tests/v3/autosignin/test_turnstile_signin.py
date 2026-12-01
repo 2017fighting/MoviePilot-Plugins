@@ -236,3 +236,84 @@ def test_dedicated_handler_result_is_untouched_by_turnstile(monkeypatch, cloudfl
     assert result.success is False and result.code == "" and "验证码错误" in result.message
     cloudflare.identity.assert_not_called()
     cloudflare.solve_turnstile.assert_not_called()
+
+
+# 脚本显式渲染型：页面无 .cf-turnstile 容器，签到表单由 turnstile.render 字面量挂载 Turnstile。
+_EXPLICIT_FORM = ('<form id="frmSignin" action="attendance.php" method="post">'
+                  '<input type="hidden" name="csrf_token" value="abc">'
+                  '<div id="ts-box"></div>'
+                  '<script>turnstile.render("#ts-box", {sitekey: "' + _SITEKEY + '", action: "signin", '
+                  'cData: "user-42", "response-field-name": "cf_token"});</script>'
+                  '<input type="submit" value="签到"></form>')
+
+
+def test_explicit_render_site_signs_in_with_render_call_parameters(monkeypatch, cloudflare):
+    """显式渲染型端到端：sitekey / action / cdata / 字段名取自渲染调用，解盾显式带全，提交用同一字段名。"""
+    page = _LOGIN + _EXPLICIT_FORM
+    factory = _requests(monkeypatch, [_response(page), _response(page), _response(_SIGNED)])
+
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+
+    assert result == SiteResult("测试站", "签到成功", True, True)
+    cloudflare.solve_turnstile.assert_called_once()
+    kwargs = cloudflare.solve_turnstile.call_args.kwargs
+    # 页面里没有容器，服务无从回退读取：sitekey / action / cdata / 字段名必须全部显式传入。
+    assert kwargs["sitekey"] == _SITEKEY and kwargs["action"] == "signin" and kwargs["cdata"] == "user-42"
+    assert kwargs["response_field_name"] == "cf_token"
+    assert cloudflare.solve_turnstile.call_args.args == ("https://pt.example/attendance.php",)
+    assert factory.return_value.post_res.call_args.kwargs["url"] == "https://pt.example/attendance.php"
+    assert factory.return_value.post_res.call_args.kwargs["data"] == {"csrf_token": "abc", "cf_token": "tok-1"}
+
+
+# 站点自建 gate：脚本先向接口取 sitekey 再渲染，页面里没有可取的字面量。
+_GATE_PAGE = ('<form id="frmSignin" action="attendance.php" method="post">'
+              '<input type="hidden" name="csrf_token" value="abc"><div id="ts-box"></div>'
+              '<script>$.get("ajax_turnstile.php", function (r) { turnstile.render("#ts-box", {sitekey: r.sitekey}); });</script>'
+              '<input type="submit" value="签到"></form>')
+
+
+@pytest.mark.parametrize("page,reason", [
+    pytest.param(_GATE_PAGE, "sitekey 由站点脚本动态下发", id="gate-sitekey-delivered-by-ajax"),
+    pytest.param(_EXPLICIT_FORM.replace('sitekey: "' + _SITEKEY + '", ', ""), "取不到 sitekey", id="render-without-sitekey"),
+    pytest.param(_EXPLICIT_FORM.replace('"' + _SITEKEY + '"', "SITE_KEY"), "取不到 sitekey", id="render-sitekey-from-variable"),
+    pytest.param(_LOGIN + '<form action="attendance.php"><div class="cf-turnstile" data-sitekey="' + _SITEKEY
+                 + '" data-response-field="false"></div></form>', "未生成隐藏字段", id="container-hidden-input-disabled"),
+])
+def test_unsupported_shape_reports_failure_without_solving(monkeypatch, cloudflare, page, reason):
+    """形态不支持时带 code 明确报「该站形态暂不支持」：不解盾、不提交，也不会被登录回退盖成「登录成功，签到未确认」。"""
+    factory = _requests(monkeypatch, [_response(_LOGIN + page)])
+
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+
+    assert result.success is False and result.logged_in is False and not result.completed
+    assert result.code and result.code.startswith("unsupported_shape")
+    assert "签到失败，该站形态暂不支持：" in result.message and reason in result.message
+    # 不浪费一次解盾，也不提交；只发了站点 UA 的那一次 GET。
+    cloudflare.identity.assert_not_called()
+    cloudflare.solve_turnstile.assert_not_called()
+    assert factory.call_count == 1
+    factory.return_value.post_res.assert_not_called()
+
+
+def test_unsupported_shape_is_not_replaced_by_login_fallback(monkeypatch, cloudflare):
+    """经 signin_site 入口：形态不支持的失败带 code，跳过登录回退，原文案与 code 原样保留。"""
+    monkeypatch.setattr("app.plugins.autosignin.RequestUtils", Mock(return_value=SimpleNamespace(
+        get_res=Mock(return_value=_response(_LOGIN + _GATE_PAGE)), post_res=Mock(), update_cookies=Mock(), close=Mock())))
+    monkeypatch.setattr("app.plugins.autosignin.settings", SimpleNamespace(PROXY={}, PROXY_SERVER={}))
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", Mock())
+    monkeypatch.setattr(AutoSignIn, "_with_site_ua", lambda self, site: site)
+    plugin = object.__new__(AutoSignIn)
+    monkeypatch.setattr(plugin, "_AutoSignIn__build_class", Mock(return_value=None))
+    monkeypatch.setattr(plugin, "_api_login_preferred", Mock(return_value=False))
+    login_result = Mock(return_value=SiteResult("测试站", "登录成功", True, True))
+    monkeypatch.setattr(plugin, "_login_result", login_result)
+
+    result = plugin.signin_site({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                 "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+
+    assert result.code.startswith("unsupported_shape") and "该站形态暂不支持" in result.message
+    assert result.message != "登录成功，签到未确认" and not result.completed
+    login_result.assert_not_called()
+    cloudflare.solve_turnstile.assert_not_called()

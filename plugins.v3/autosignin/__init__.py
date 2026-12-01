@@ -18,8 +18,9 @@ from app.sdk.network import SitesHelper
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.plugins.autosignin.notification import build_notification_content
-from app.plugins.autosignin.result import (SiteResult, failure_is_transient, find_turnstile_form, has_login_evidence,
-                                          has_login_form, has_signin_evidence, is_challenge_page, merge_failure_messages)
+from app.plugins.autosignin.result import (SiteResult, TURNSTILE_UNSUPPORTED_CODE, detect_turnstile_shape,
+                                          failure_is_transient, has_login_evidence, has_login_form, has_signin_evidence,
+                                          is_challenge_page, merge_failure_messages)
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
@@ -2041,11 +2042,15 @@ class AutoSignIn(_PluginBase):
             if has_signin_evidence(page_source):
                 logger.info(f"{site} 签到成功，已确认站点返回的签到状态")
                 return SiteResult(site, "签到成功", True, True)
-            if find_turnstile_form(page_source, checkin_url):
+            detection = detect_turnstile_shape(page_source, checkin_url)
+            if detection:
+                if detection.code:
+                    # 有 Turnstile 但该站形态不支持（渲染型取不到 sitekey、门控型、关闭隐藏字段）：不解盾，明确报错。
+                    return AutoSignIn.__turnstile_failure(site, detection.reason, detection.code)
                 if render:
                     # 页面源码是 DOM 序列化读不到 token，且会话已关闭，浏览器仿真不能代提交。
                     return AutoSignIn.__turnstile_failure(site, "浏览器仿真不能代提交 Turnstile 签到")
-                # 签到表单内嵌 Turnstile 容器：按解盾身份重新探测、解 token、提交并回读确认。
+                # 签到表单内有 Turnstile（容器型或脚本显式渲染型）：按解盾身份重新探测、解 token、提交并回读确认。
                 return AutoSignIn.__turnstile_signin(site_info, checkin_url)
             logger.info(f"{site} 登录成功，签到未确认")
             return SiteResult(site, "登录成功，签到未确认", False, True)
@@ -2076,7 +2081,8 @@ class AutoSignIn(_PluginBase):
     @classmethod
     def __turnstile_signin(cls, site_info: CommentedMap, checkin_url: str) -> SiteResult:
         """
-        容器型 Turnstile 签到：探测 GET → 解 token → 提交 → 回读确认，全程同一 session、同一解盾身份、同一代理。
+        Turnstile 签到（容器型或脚本显式渲染型）：探测 GET → 解 token → 提交 → 回读确认，
+        全程同一 session、同一解盾身份、同一代理。
 
         站点开了浏览器仿真时页面源码是 DOM 序列化读不到 token，且会话已关闭，直接报不支持。
         """
@@ -2109,9 +2115,13 @@ class AutoSignIn(_PluginBase):
             if has_signin_evidence(res.text):
                 logger.info(f"{site} 今日已签到，无需提交 Turnstile")
                 return SiteResult(site, "签到成功", True, True)
-            form = find_turnstile_form(res.text, res.url)
-            if form is None:
-                return cls.__turnstile_failure(site, "未定位到签到表单内的 Turnstile 容器")
+            detection = detect_turnstile_shape(res.text, res.url)
+            if detection is None:
+                return cls.__turnstile_failure(site, "未定位到签到表单内的 Turnstile")
+            if detection.code:
+                # 探测页与首次读取的形态不一致（如站点按会话轮换）：同样明确报不支持，不解盾。
+                return cls.__turnstile_failure(site, detection.reason, detection.code)
+            form = detection.form
             token = cls.__turnstile_solve(cloudflare, site, res, form, proxy, deadline, identity)
             if isinstance(token, SiteResult):
                 return token
@@ -2172,6 +2182,8 @@ class AutoSignIn(_PluginBase):
             return "Turnstile 解盾服务配置错误，请检查宿主 cfsolve 设置"
         if code == "unsupported_challenge":
             return "Turnstile 解盾服务不支持该站构建，请联系运维"
+        if code == TURNSTILE_UNSUPPORTED_CODE:
+            return "该站 Turnstile 形态暂不支持，请反馈给开发者"
         if code == "challenge_page_not_cleared":
             return "签到页被 Cloudflare 挑战，请打开站点浏览器仿真"
         if code == "invalid_request":

@@ -1,18 +1,33 @@
-"""签到表单内的 Turnstile 容器检测：只认容器型，且必须定位到签到表单。"""
+"""签到页内的 Turnstile 检测：容器型、脚本显式渲染型，以及门控型 / 关闭隐藏字段等报不支持的情形。"""
 
 import pytest
 
-from app.plugins.autosignin.result import TurnstileForm, find_turnstile_form
+from app.plugins.autosignin.result import (TURNSTILE_DEFAULT_RESPONSE_FIELD, TurnstileDetection, TurnstileForm,
+                                           detect_turnstile_shape, find_turnstile_form)
 
 _LOGIN = '<a href="logout.php">退出</a>'
 _SITEKEY = "0x4AAAAAAA_signin_sitekey"
 _LOGIN_SITEKEY = "0x4AAAAAAA_login_sitekey"
+_PAGE = "https://pt.example/attendance.php"
+_SIGNIN_FORM = "https://pt.example/attendance.php"
 
 
 def container(sitekey=_SITEKEY, **attrs):
     """生成容器型 Turnstile 容器，属性按 data-* 形式输出。"""
     extra = "".join(f' data-{key.replace("_", "-")}="{value}"' for key, value in attrs.items())
     return f'<div class="cf-turnstile" data-sitekey="{sitekey}"{extra}></div>'
+
+
+def render_call(target="'#ts-box'", params="sitekey: '0x4AAAAAAA_signin_sitekey', action: 'signin', cData: 'user-42', "
+                              "'response-field-name': 'cf_token'"):
+    """生成脚本显式渲染 Turnstile 的调用，参数是对象字面量。"""
+    return f'<script>turnstile.render({target}, {{{params}}});</script>'
+
+
+# 渲染目标在签到表单内；页面没有 .cf-turnstile 容器。
+_EXPLICIT_PAGE = (_LOGIN + '<form id="frmSignin" action="attendance.php" method="post">'
+                  '<input type="hidden" name="csrf_token" value="abc"><div id="ts-box"></div>{script}'
+                  '<input type="submit" value="签到"></form>')
 
 
 def test_container_in_signin_form_is_described():
@@ -67,18 +82,169 @@ def test_signin_form_wins_over_login_form_container():
     assert find_turnstile_form(reversed_page, "https://pt.example/").sitekey == _SITEKEY
 
 
+# 显式渲染型样本：字面量写法、引号、注释包装、驼峰键、responseField 对象各不相同，取值结果一致。
+_EXPLICIT_SAMPLES = [
+    pytest.param(render_call(), dict(sitekey=_SITEKEY, action="signin", cdata="user-42", response_field="cf_token"),
+                 id="single-quoted-literal"),
+    pytest.param('<script type="text/javascript">\n<!--\nturnstile.render(document.getElementById("ts-box"), '
+                 '{"sitekey": "' + _SITEKEY + '", "action": "signin", "cData": "user-42", "responseField": {"name": "cf_token"}});\n//-->\n</script>',
+                 dict(sitekey=_SITEKEY, action="signin", cdata="user-42", response_field="cf_token"),
+                 id="comment-wrapped-element-target-camel-case-nested-response-field"),
+    pytest.param('<script>var ready = true; if (ready) {\n  turnstile.renderExplicit("#ts-box", {\n'
+                 '    sitekey: "' + _SITEKEY + '",\n    "action": "signin",\n    cData: "user-42",\n'
+                 '    "response-field-name": "cf_token",\n    theme: "dark",\n  });\n}</script>',
+                 dict(sitekey=_SITEKEY, action="signin", cdata="user-42", response_field="cf_token"),
+                 id="multiline-render-explicit-with-extra-options"),
+    pytest.param(render_call(params='"sitekey": "' + _SITEKEY + '", callback: function (t) { console.log(t); }'),
+                 dict(sitekey=_SITEKEY, action="", cdata="", response_field=TURNSTILE_DEFAULT_RESPONSE_FIELD),
+                 id="function-valued-option-ignored-and-optional-keys-default"),
+]
+
+
+@pytest.mark.parametrize("script,expected", _EXPLICIT_SAMPLES)
+def test_explicit_render_in_signin_form_is_described(script, expected):
+    """页面无容器但脚本以字面量渲染 Turnstile：sitekey / action / cdata / 字段名从渲染调用取，表单是渲染目标所在表单。"""
+    detection = detect_turnstile_shape(_LOGIN + _EXPLICIT_PAGE.format(script=script), _PAGE)
+    assert detection.code == "" and detection.reason == ""
+    assert detection.form == TurnstileForm(form_action=_SIGNIN_FORM, hidden_inputs={"csrf_token": "abc"}, **expected)
+    # 既有入口与检测结果一致：能描述出表单就返回它。
+    assert find_turnstile_form(_LOGIN + _EXPLICIT_PAGE.format(script=script), _PAGE) == detection.form
+
+
+def test_explicit_render_response_field_falls_back_to_hidden_input_then_default():
+    """渲染型未声明字段名时沿用同一规则：表单内含 turnstile 的隐藏字段优先，再缺省组件缺省名。"""
+    with_hidden = _LOGIN + _EXPLICIT_PAGE.format(script=render_call(params="sitekey: '0x4AAAAAAA_signin_sitekey'")).replace(
+        "<input type=\"submit\"", '<input type="hidden" name="turnstile_response" value=""><input type="submit"')
+    detection = detect_turnstile_shape(with_hidden, _PAGE)
+    assert detection.form.response_field == "turnstile_response"
+    assert detection.form.hidden_inputs == {"csrf_token": "abc", "turnstile_response": ""}
+    bare = detect_turnstile_shape(_LOGIN + _EXPLICIT_PAGE.format(script=render_call(params="sitekey: '0x4AAAAAAA_signin_sitekey'")), _PAGE)
+    assert bare.form.response_field == TURNSTILE_DEFAULT_RESPONSE_FIELD
+
+
+def test_explicit_render_target_outside_form_falls_back_to_signin_form_rule():
+    """渲染目标不在任何表单内时退回「含签到关键字的 form」规则；没有关键字时排除登录框取剩余表单。"""
+    by_keyword = (_LOGIN + '<form action="takelogin.php"><input type="password"></form>'
+                  + '<div id="ts-box"></div>' + render_call()
+                  + '<form id="attendance" action="attendance.php"><input type="hidden" name="csrf_token" value="abc"></form>'
+                  + '<form action="other.php"></form>')
+    form = detect_turnstile_shape(by_keyword, _PAGE).form
+    assert form.form_action == _SIGNIN_FORM and form.sitekey == _SITEKEY and form.hidden_inputs == {"csrf_token": "abc"}
+    by_exclusion = (_LOGIN + '<div id="ts-box"></div>' + render_call()
+                    + '<form action="takelogin.php"><input type="password"></form>'
+                    + '<form action="signin.php"><input type="hidden" name="t" value="1"></form>')
+    form = detect_turnstile_shape(by_exclusion, _PAGE).form
+    assert form.form_action == "https://pt.example/signin.php" and form.hidden_inputs == {"t": "1"}
+
+
+# 有 Turnstile 但形态不支持：都报「该站形态暂不支持」，code 形如 unsupported_shape，且 find_turnstile_form 仍为 None。
+_UNSUPPORTED_SAMPLES = [
+    pytest.param(_LOGIN + _EXPLICIT_PAGE.format(script=render_call(params="action: 'signin', cData: 'user-42'")),
+                 "取不到 sitekey", id="render-literal-without-sitekey"),
+    pytest.param(_LOGIN + _EXPLICIT_PAGE.format(script=render_call(params="sitekey: SITE_KEY, action: 'signin'")),
+                 "取不到 sitekey", id="render-sitekey-from-variable"),
+    pytest.param(_LOGIN + _EXPLICIT_PAGE.format(script=render_call(params="sitekey: getSiteKey(), action: 'signin'")),
+                 "取不到 sitekey", id="render-sitekey-from-function-call"),
+    pytest.param(_LOGIN + _EXPLICIT_PAGE.format(script=render_call(params="sitekey: SITE_KEY + '-v2'")),
+                 "取不到 sitekey", id="render-sitekey-from-concatenation"),
+    pytest.param(_LOGIN + _EXPLICIT_PAGE.format(script=render_call(params="opts")),
+                 "参数不是可解析", id="render-params-not-an-object-literal"),
+    pytest.param(_LOGIN + _EXPLICIT_PAGE.format(script='<script>turnstile.render("#ts-box");</script>'),
+                 "参数不是可解析", id="render-without-params"),
+    pytest.param(_LOGIN + _EXPLICIT_PAGE.format(script='<script>turnstile.render(</script>'),
+                 "参数不是可解析", id="render-call-is-not-parseable"),
+    pytest.param(_LOGIN + '<a href="logout.php">退出</a><div id="ts-box"></div>' + render_call()
+                 + '<form action="takelogin.php"><input type="password"></form>',
+                 "未定位到签到表单", id="render-target-and-no-signin-form"),
+    pytest.param(_LOGIN + render_call(target="'#nowhere'"), "未定位到签到表单",
+                 id="render-target-not-found-and-no-form"),
+    pytest.param(_LOGIN + '<form action="attendance.php">' + container(response_field="false") + "</form>",
+                 "未生成隐藏字段", id="container-response-field-false"),
+    pytest.param(_LOGIN + _EXPLICIT_PAGE.format(script=render_call(
+        params="sitekey: '0x4AAAAAAA_signin_sitekey', 'response-field': 'false'")),
+        "未生成隐藏字段", id="render-response-field-false"),
+]
+
+
+@pytest.mark.parametrize("page,reason_hint", _UNSUPPORTED_SAMPLES)
+def test_unsupported_shapes_report_reason_and_no_form(page, reason_hint):
+    """有 Turnstile 但形态不支持：form 为空、code 为 unsupported_shape、原因指明哪一步不支持；不会被当成「无 Turnstile」。"""
+    detection = detect_turnstile_shape(page, _PAGE)
+    assert isinstance(detection, TurnstileDetection)
+    assert detection.form is None
+    assert detection.code == "unsupported_shape"
+    assert "该站形态暂不支持" in detection.reason and reason_hint.lower() in detection.reason.lower()
+    assert find_turnstile_form(page, _PAGE) is None
+
+
+# 门控型样本：sitekey 由站点脚本先向接口取值再渲染，页面里根本没有可取的字面量。
+_GATE_SAMPLES = [
+    pytest.param('<div id="turnstile_gate"></div><script>$.get("ajax_turnstile.php", function (k) { '
+                 'turnstile.render("#turnstile_gate", {sitekey: k.sitekey}); });</script>'
+                 + '<form action="attendance.php"><input type="submit" value="签到"></form>',
+                 id="hdwing-gate-then-render-with-variable-sitekey"),
+    pytest.param('<script>fetch("/api/turnstile/sitekey").then(function (r) { return r.json(); }).then(function (d) { '
+                 'turnstile.render("#ts-box", {sitekey: d.sitekey}); });</script>'
+                 + '<form action="attendance.php"><div id="ts-box"></div></form>',
+                 id="fetch-sitekey-endpoint-then-render"),
+    pytest.param('<script>var xhr = new XMLHttpRequest(); xhr.open("GET", "/gate/captcha.php"); '
+                 'xhr.onload = function () { turnstile.render("#ts-box", {sitekey: JSON.parse(xhr.responseText).sitekey}); };'
+                 '</script><form action="attendance.php"><div id="ts-box"></div></form>',
+                 id="xhr-captcha-endpoint-then-render"),
+    pytest.param('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
+                 '<form action="attendance.php"><div id="ts-box"></div></form>'
+                 '<script>$.ajax({url: "ajax_turnstile.php", success: function (r) { $("#ts-box").html(r.html); '
+                 'turnstile.render("#ts-box", {sitekey: r.sitekey, action: "signin"}); }});</script>',
+                 id="ajax-delivers-sitekey-and-renders-into-form"),
+]
+
+
+@pytest.mark.parametrize("page", _GATE_SAMPLES)
+def test_gate_shape_is_unsupported_and_names_dynamic_sitekey(page):
+    """门控型：脚本先拉取 sitekey 再渲染 → 直接报不支持「sitekey 由站点脚本动态下发」，不尝试解析。"""
+    detection = detect_turnstile_shape(page, _PAGE)
+    assert detection.form is None and detection.code == "unsupported_shape"
+    assert "该站形态暂不支持：sitekey 由站点脚本动态下发" in detection.reason
+    assert find_turnstile_form(page, _PAGE) is None
+
+
+def test_gate_marker_alone_does_not_hide_a_complete_container():
+    """页面既有完整容器又有门控型的 ajax 调用时，容器型优先，不被门控特征误伤。"""
+    page = (_LOGIN + '<form action="attendance.php">' + container() + '</form>'
+            '<script>$.get("ajax_turnstile.php", function (r) { turnstile.render("#login-ts", {sitekey: r.sitekey}); });</script>')
+    detection = detect_turnstile_shape(page, _PAGE)
+    assert detection.code == "" and detection.form.sitekey == _SITEKEY
+
+
+def test_complete_container_wins_over_render_call_with_variable_sitekey():
+    """签到表单内已有完整容器时优先用容器，不受页面别处的渲染调用干扰（多容器 / 登录框干扰同理）。"""
+    page = (_LOGIN + '<form action="attendance.php">' + container(action="signin") + "</form>"
+            + '<form action="takelogin.php"><input type="password"><div id="ts-box"></div>'
+            + render_call(params="sitekey: LOGIN_KEY") + "</form>")
+    detection = detect_turnstile_shape(page, _PAGE)
+    assert detection.code == "" and detection.form.sitekey == _SITEKEY and detection.form.action == "signin"
+
+
 @pytest.mark.parametrize("page", [
     _LOGIN + "<span>今日已签到</span>",
     _LOGIN + '<form action="attendance.php"><input type="submit" value="签到"></form>',
-    # 容器不在任何表单内（显式渲染型，票 10）与无 sitekey 的容器都不算容器型。
     _LOGIN + container(),
     _LOGIN + '<form action="attendance.php"><div class="cf-turnstile"></div></form>',
     _LOGIN + '<form action="attendance.php"><div class="cf-turnstile" data-sitekey=""></div></form>',
+    # 只引用 api.js、没有任何渲染调用：没有 Turnstile 可解，流程照旧。
+    _LOGIN + '<form action="attendance.php"><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
+             '<input type="submit" value="签到"></form>',
+    # 与 sitekey / gate / captcha 无关的异步请求，也不是 Turnstile。
+    _LOGIN + '<form action="attendance.php"><script>fetch("/api/userinfo.php").then(function () {});</script>'
+             '<input type="submit" value="签到"></form>',
+    # 页面里有 turnstile 字样但没有渲染调用也没有容器（例如只是说明文字）。
+    _LOGIN + '<form action="attendance.php"><p>本站启用了 turnstile 人机验证</p><input type="submit" value="签到"></form>',
     "",
 ])
-def test_pages_without_container_in_a_form_return_none(page):
-    """无容器、容器不在表单内或无 sitekey 时返回 None，流程回到原逻辑。"""
-    assert find_turnstile_form(page, "https://pt.example/attendance.php") is None
+def test_pages_without_turnstile_return_none(page):
+    """没有 Turnstile、或容器无 sitekey且无渲染调用时返回 None，流程回到原逻辑。"""
+    assert detect_turnstile_shape(page, _PAGE) is None
+    assert find_turnstile_form(page, _PAGE) is None
 
 
 def test_optional_action_and_cdata_default_to_empty():
@@ -110,3 +276,25 @@ def test_coded_failure_message_is_classified_as_solve_service_error():
                                          1, [1], [1])
     titles = [block.title or "" for block in content.blocks[3:-1]]
     assert titles == ["解盾服务异常"]
+
+
+def test_explicit_render_prefers_signin_widget_over_login_widget():
+    """页面先用脚本渲染登录框的 Turnstile 再渲染签到框的：取签到表单内目标的那次调用。"""
+    page = (_LOGIN + '<form action="takelogin.php"><input type="password"><div id="login-ts"></div></form>'
+            + render_call(target="'#login-ts'", params="sitekey: '0x4AAAAAAA_login_sitekey'")
+            + '<form action="attendance.php"><div id="ts-box"></div></form>'
+            + render_call(target="'#ts-box'", params=f"sitekey: '{_SITEKEY}', action: 'signin'"))
+    detection = detect_turnstile_shape(page, _PAGE)
+    assert detection.code == ""
+    assert detection.form.sitekey == _SITEKEY and detection.form.action == "signin"
+    assert detection.form.form_action == _SIGNIN_FORM
+
+
+def test_explicit_render_skips_unparseable_call_when_another_is_complete():
+    """一处渲染的 sitekey 是变量、另一处是完整字面量时，按完整的那处走，不因前者报不支持。"""
+    page = (_LOGIN + '<form action="other.php"><div id="other-ts"></div></form>'
+            + render_call(target="'#other-ts'", params="sitekey: OTHER_KEY")
+            + _EXPLICIT_PAGE.format(script=render_call(target="'#ts-box'")))
+    detection = detect_turnstile_shape(page, _PAGE)
+    assert detection.code == "" and detection.form.sitekey == _SITEKEY
+    assert detection.form.form_action == _SIGNIN_FORM
