@@ -1,7 +1,8 @@
 """签到结果及页面证据校验，禁止用登录状态或缺失按钮推断签到完成。"""
 
 import re
-from typing import NamedTuple
+from typing import Dict, NamedTuple, Optional
+from urllib.parse import urljoin
 
 from app.adapters.network.cloudflare import under_challenge
 from app.sdk.network import SiteUtils
@@ -34,6 +35,75 @@ class SiteResult(NamedTuple):
     def completed(self) -> bool:
         """已签到或确认登录均完成本轮访问任务，签到 API 仍单独使用 success。"""
         return self.success or self.logged_in
+
+
+class TurnstileForm(NamedTuple):
+    """签到表单内 Turnstile 容器的表单描述，字段取值均来自容器属性与所在表单。"""
+
+    # 表单提交地址，按页面地址补全为绝对地址。
+    form_action: str
+    # 容器 data-sitekey，调用解盾服务时必须显式传入。
+    sitekey: str
+    # 容器 data-action，未声明为空串。
+    action: str
+    # 容器 data-cdata，未声明为空串。
+    cdata: str
+    # 提交表单时放 token 的字段名。
+    response_field: str
+    # 表单内已有的隐藏字段，提交时原样带上。
+    hidden_inputs: Dict[str, str]
+
+
+# Cloudflare Turnstile 组件缺省生成的响应字段名。
+TURNSTILE_DEFAULT_RESPONSE_FIELD = "cf-turnstile-response"
+
+
+def find_turnstile_form(source: str, page_url: Optional[str] = None) -> Optional[TurnstileForm]:
+    """
+    定位签到表单内的 Turnstile 容器（容器型），返回表单描述；没有则返回 None。
+
+    候选表单是含有带 data-sitekey 的 .cf-turnstile 后代的 form。多个候选时优先 action 或 id 含
+    attendance 的签到表单，其次排除带密码框的登录表单，最后取第一个。响应字段名依次读容器的
+    data-response-field-name、表单内名字含 turnstile 的隐藏字段、组件缺省名。
+    """
+    if not source:
+        return None
+    document = etree.HTML(source)
+    if document is None:
+        return None
+    candidates = [form for form in document.xpath("//form")
+                  if form.xpath(".//*[contains(concat(' ', normalize-space(@class), ' '), ' cf-turnstile ')]")]
+    signin_forms = [form for form in candidates
+                    if "attendance" in f"{form.get('action') or ''} {form.get('id') or ''}".lower()]
+    if signin_forms:
+        candidates = signin_forms
+    else:
+        non_login = [form for form in candidates
+                     if not form.xpath(".//input[translate(@type, 'PASSWORD', 'password')='password']")]
+        if non_login:
+            candidates = non_login
+    for form in candidates:
+        for widget in form.xpath(
+                ".//*[contains(concat(' ', normalize-space(@class), ' '), ' cf-turnstile ')]"):
+            sitekey = (widget.get("data-sitekey") or "").strip()
+            if not sitekey:
+                continue
+            hidden_inputs = {}
+            for node in form.xpath(".//input[@type='hidden' and @name]"):
+                hidden_inputs[node.get("name")] = node.get("value") or ""
+            response_field = (widget.get("data-response-field-name") or "").strip()
+            if not response_field:
+                named = form.xpath(".//input[@type='hidden' and contains(translate(@name, 'TURNSTILE', 'turnstile'), 'turnstile')]/@name")
+                response_field = (named[0] or "").strip() if named else ""
+            return TurnstileForm(
+                form_action=urljoin(page_url, form.get("action") or "") if page_url else (form.get("action") or ""),
+                sitekey=sitekey,
+                action=(widget.get("data-action") or "").strip(),
+                cdata=(widget.get("data-cdata") or "").strip(),
+                response_field=response_field or TURNSTILE_DEFAULT_RESPONSE_FIELD,
+                hidden_inputs=hidden_inputs,
+            )
+    return None
 
 
 def merge_failure_messages(*messages: str) -> str:
