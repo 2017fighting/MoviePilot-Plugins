@@ -1,4 +1,5 @@
 import re
+import time
 import traceback
 from datetime import datetime, timedelta
 from multiprocessing.dummy import Pool as ThreadPool
@@ -17,8 +18,8 @@ from app.sdk.network import SitesHelper
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.plugins.autosignin.notification import build_notification_content
-from app.plugins.autosignin.result import (SiteResult, has_login_evidence, has_login_form, has_signin_evidence,
-                                          is_challenge_page, merge_failure_messages)
+from app.plugins.autosignin.result import (SiteResult, find_turnstile_form, has_login_evidence, has_login_form,
+                                          has_signin_evidence, is_challenge_page, merge_failure_messages)
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
@@ -62,6 +63,15 @@ class AutoSignIn(_PluginBase):
     _RANDOM_EXECUTIONS = 2
     _RANDOM_BEGIN_HOUR = 9
     _RANDOM_END_HOUR = 23
+
+    # Turnstile 签到：单站总时长下限（秒），与天空、 opener 等复杂处理器同式；实际预算随站点超时放宽。
+    _TURNSTILE_MIN_BUDGET = 90
+    # 解盾服务把单次解盾钳制在 35 s 以上，剩余预算低于它时发起解盾也只会超时。
+    _TURNSTILE_MIN_REMAINING = 35
+    # 单次解盾上限（秒），取剩余预算与该值的较小者。
+    _TURNSTILE_SOLVE_LIMIT = 90
+    # 可重试类失败原样重发的最多次数。
+    _TURNSTILE_MAX_RESENDS = 1
 
     # 定时器
     _scheduler: Optional[BackgroundScheduler] = None
@@ -2019,12 +2029,146 @@ class AutoSignIn(_PluginBase):
             if has_signin_evidence(page_source):
                 logger.info(f"{site} 签到成功，已确认站点返回的签到状态")
                 return SiteResult(site, "签到成功", True, True)
+            if find_turnstile_form(page_source, checkin_url):
+                if render:
+                    # 页面源码是 DOM 序列化读不到 token，且会话已关闭，浏览器仿真不能代提交。
+                    return AutoSignIn.__turnstile_failure(site, "浏览器仿真不能代提交 Turnstile 签到")
+                # 签到表单内嵌 Turnstile 容器：按解盾身份重新探测、解 token、提交并回读确认。
+                return AutoSignIn.__turnstile_signin(site_info, checkin_url)
             logger.info(f"{site} 登录成功，签到未确认")
             return SiteResult(site, "登录成功，签到未确认", False, True)
         except Exception as e:
             logger.warn("%s 签到失败：%s" % (site, str(e)))
             traceback.print_exc()
             return SiteResult(site, f"签到失败：{str(e)}！", False)
+
+    @classmethod
+    def __cloudflare_facade(cls) -> Any:
+        """惰性获取宿主 cfsolve 门面（app.sdk.cloudflare）；不可用时返回 None。"""
+        try:
+            from app.sdk import cloudflare
+            return cloudflare
+        except Exception as e:
+            logger.debug(f"宿主未提供 cfsolve 门面，Turnstile 签到不可用：{str(e)}")
+            return None
+
+    @classmethod
+    def __turnstile_failure(cls, site: str, reason: str, code: str = "") -> SiteResult:
+        """Turnstile 分支失败：code 只进日志，文案不含服务端错误码原文。"""
+        if code:
+            logger.warn(f"{site} Turnstile 签到失败：{reason}（code={code}）")
+        else:
+            logger.warn(f"{site} Turnstile 签到失败：{reason}")
+        return SiteResult(site, f"签到失败，{reason}", False, False, code)
+
+    @classmethod
+    def __turnstile_signin(cls, site_info: CommentedMap, checkin_url: str) -> SiteResult:
+        """
+        容器型 Turnstile 签到：探测 GET → 解 token → 提交 → 回读确认，全程同一 session、同一解盾身份、同一代理。
+
+        站点开了浏览器仿真时页面源码是 DOM 序列化读不到 token，且会话已关闭，直接报不支持。
+        """
+        site = site_info.get("name")
+        if site_info.get("render"):
+            return cls.__turnstile_failure(site, "浏览器仿真不能代提交 Turnstile 签到")
+        cloudflare = cls.__cloudflare_facade()
+        identity = cloudflare.identity() if cloudflare else None
+        if not identity or not identity.user_agent:
+            return cls.__turnstile_failure(site, "Turnstile 签到需要宿主配置 cfsolve，请配置后重试或打开站点浏览器仿真")
+        # 预算覆盖探测、解盾、提交与回读；至少留出一次请求余量。
+        timeout = site_info.get("timeout") or 60
+        budget = max(cls._TURNSTILE_MIN_BUDGET, int(timeout) + 30)
+        deadline = time.monotonic() + budget
+        proxy = cloudflare.proxy_url(use_proxy=site_info.get("proxy"), proxies=settings.PROXY)
+        proxies = {"http": proxy, "https": proxy} if proxy and proxy != "direct" else None
+        # 探测与后续提交、回读共用一个 session，UA 必须是解盾身份。
+        session = RequestUtils(cookies=site_info.get("cookie"), ua=identity.user_agent, proxies=proxies,
+                               use_session=True, timeout=timeout)
+        try:
+            res = session.get_res(url=checkin_url)
+            if res is None:
+                return cls.__turnstile_failure(site, "无法打开签到页")
+            if res.status_code != 200:
+                return cls.__turnstile_failure(site, f"状态码：{res.status_code}！")
+            if is_challenge_page(res.text):
+                return cls.__turnstile_failure(site, "签到页被 Cloudflare 挑战，请打开站点浏览器仿真")
+            if not has_login_evidence(res.text):
+                return cls.__turnstile_failure(site, "未识别到登录状态")
+            if has_signin_evidence(res.text):
+                logger.info(f"{site} 今日已签到，无需提交 Turnstile")
+                return SiteResult(site, "签到成功", True, True)
+            form = find_turnstile_form(res.text, res.url)
+            if form is None:
+                return cls.__turnstile_failure(site, "未定位到签到表单内的 Turnstile 容器")
+            token = cls.__turnstile_solve(cloudflare, site, res, form, proxy, deadline, identity)
+            if isinstance(token, SiteResult):
+                return token
+            # 站点在 GET 时轮换的会话 cookie 以响应为准，再 POST。
+            session.update_cookies(res.cookies.get_dict() if res.cookies else {})
+            data = {**form.hidden_inputs, form.response_field: token}
+            post_res = session.post_res(url=form.form_action, data=data)
+            if post_res is None:
+                return cls.__turnstile_failure(site, "签到提交无响应")
+            if post_res.status_code != 200:
+                return cls.__turnstile_failure(site, f"签到提交状态码：{post_res.status_code}！")
+            # 提交后用同一 session 回读确认，GET 无副作用。
+            confirm = session.get_res(url=res.url)
+            if confirm is not None and has_signin_evidence(confirm.text):
+                logger.info(f"{site} Turnstile 签到成功，已回读确认")
+                return SiteResult(site, "签到成功", True, True)
+            return cls.__turnstile_failure(site, "提交后未确认到签到成功状态", "confirm_failed")
+        except Exception as e:
+            logger.warn("%s Turnstile 签到失败：%s" % (site, str(e)))
+            traceback.print_exc()
+            return cls.__turnstile_failure(site, str(e))
+        finally:
+            session.close()
+
+    @classmethod
+    def __turnstile_solve(cls, cloudflare: Any, site: str, res: Any, form: Any, proxy: str,
+                          deadline: float, identity: Any) -> Any:
+        """按剩余预算解 token；可重试类失败最多原样重发一次，成功时返回 token 字符串。"""
+        for _ in range(cls._TURNSTILE_MAX_RESENDS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining < cls._TURNSTILE_MIN_REMAINING:
+                return cls.__turnstile_failure(site, f"单站签到超时（剩余预算不足 {cls._TURNSTILE_MIN_REMAINING} 秒）")
+            result = cloudflare.solve_turnstile(
+                res.url, html=res.text, sitekey=form.sitekey, action=form.action or None, cdata=form.cdata or None,
+                response_field_name=form.response_field, proxy=proxy,
+                timeout=int(min(remaining, cls._TURNSTILE_SOLVE_LIMIT)),
+            )
+            if getattr(result, "ok", False):
+                if getattr(result, "user_agent", None) != identity.user_agent:
+                    return cls.__turnstile_failure(site, "解盾身份与本次请求不一致，已丢弃 token", "identity_mismatch")
+                token = getattr(getattr(result, "turnstile", None), "token", "")
+                if not token:
+                    return cls.__turnstile_failure(site, "解盾服务未返回 token", "empty_token")
+                return token
+            code = getattr(result, "code", "") or ""
+            request_id = getattr(result, "request_id", "") or ""
+            logger.warn(f"{site} Turnstile 解盾失败：code={code or 'unknown'} request_id={request_id or '-'}")
+            if not getattr(result, "retryable", False) or getattr(result, "retry_with", "none") != "same_request":
+                return cls.__turnstile_failure(site, cls.__turnstile_reason(code), code)
+        return cls.__turnstile_failure(site, cls.__turnstile_reason(code, exhausted=True), code)
+
+    @staticmethod
+    def __turnstile_reason(code: str, exhausted: bool = False) -> str:
+        """把解盾服务错误码映射为不含 unauthorized / token / 429 字样的用户文案。"""
+        if code in {"queue_full", "queue_timeout", "shutting_down"}:
+            return "Turnstile 解盾服务繁忙，请稍后重试"
+        if code in {"unauthorized", "unknown_profile", "proxy_required", "invalid_proxy"}:
+            return "Turnstile 解盾服务配置错误，请检查宿主 cfsolve 设置"
+        if code == "unsupported_challenge":
+            return "Turnstile 解盾服务不支持该站构建，请联系运维"
+        if code == "challenge_page_not_cleared":
+            return "签到页被 Cloudflare 挑战，请打开站点浏览器仿真"
+        if code == "invalid_request":
+            return "Turnstile 签到请求构造错误，请反馈"
+        if code in {"payload_too_large", "not_found", "method_not_allowed"}:
+            return "Turnstile 解盾服务地址或版本不匹配"
+        if exhausted or code in {"solve_timeout", "upstream_unreachable", "cloudflare_rejected", "internal_error"}:
+            return "Turnstile 解盾失败，请稍后重试"
+        return "Turnstile 解盾失败"
 
     def login_site(self, site_info: CommentedMap) -> SiteResult:
         """
