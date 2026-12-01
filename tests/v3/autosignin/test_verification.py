@@ -328,6 +328,29 @@ def test_login_fallback_preserves_distinct_errors_without_repeating_identical_er
     stats.fail.assert_called_once()
 
 
+@pytest.mark.parametrize("code", ["queue_full", "unauthorized"])
+@pytest.mark.parametrize("login_success", [False, True])
+def test_turnstile_failure_skips_login_fallback_and_keeps_cause(monkeypatch, code, login_success):
+    """解盾失败时站点 Cookie 仍有效，首页必然可达；不能被「登录成功，签到未确认」盖掉配置错误。"""
+    plugin = object.__new__(AutoSignIn)
+    plugin._site_schema = []
+    message = "签到失败，解盾服务配置错误，请检查设置" if code == "unauthorized" else "签到失败，解盾服务繁忙"
+    base = Mock(return_value=SiteResult("测试站", message, False, False, code))
+    login = Mock(return_value=SiteResult("测试站", "登录成功" if login_success else "模拟登录失败，状态码：404", login_success))
+    monkeypatch.setattr(plugin, "_AutoSignIn__signin_base", base)
+    monkeypatch.setattr(plugin, "_login_result", login)
+    stats = SimpleNamespace(success=Mock(), fail=Mock())
+    monkeypatch.setattr("app.plugins.autosignin.SiteOper", Mock(return_value=stats))
+
+    result = plugin.signin_site(site_info())
+
+    assert result == SiteResult("测试站", message, False, False, code)
+    assert not result.completed
+    login.assert_not_called()
+    stats.success.assert_not_called()
+    stats.fail.assert_called_once()
+
+
 @pytest.mark.parametrize("action", ["signin_site", "login_site"])
 @pytest.mark.parametrize("reply, completed, message", [
     (response(payload={"message": "SUCCESS"}), True, "模拟登录成功"),
