@@ -30,6 +30,8 @@ class SiteResult(NamedTuple):
     message: str
     success: bool
     logged_in: bool = False
+    # 非空表示这是 Turnstile 分支的失败，并携带解盾服务的错误码；空串表示与 Turnstile 无关。
+    code: str = ""
 
     @property
     def completed(self) -> bool:

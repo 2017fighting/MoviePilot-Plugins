@@ -85,3 +85,28 @@ def test_optional_action_and_cdata_default_to_empty():
     """容器未声明 action / cdata 时以空串交给门面，由门面按契约处理。"""
     form = find_turnstile_form('<form action="attendance.php">' + container() + "</form>")
     assert (form.action, form.cdata, form.hidden_inputs) == ("", "", {})
+
+
+def test_site_result_code_defaults_empty_and_keeps_legacy_shape():
+    """SiteResult 新增可选 code，默认空串；四元构造与解包保持兼容。"""
+    from app.plugins.autosignin.result import SiteResult
+
+    legacy = SiteResult("测试站", "签到成功", True, True)
+    assert legacy.code == "" and legacy.completed
+    coded = SiteResult("测试站", "签到失败，解盾服务繁忙", False, False, "queue_full")
+    assert coded.code == "queue_full" and not coded.completed
+    assert len(legacy) == len(coded) == 5
+
+
+def test_coded_failure_message_is_classified_without_crash():
+    """带 code 的失败文案进入通知分类时不崩，且不被误归为登录失效。"""
+    from app.plugins.autosignin.notification import build_notification_content
+    from app.plugins.autosignin.result import SiteResult, merge_failure_messages
+
+    message = "签到失败，Turnstile 解盾服务繁忙，请稍后重试"
+    assert merge_failure_messages(message) == "Turnstile 解盾服务繁忙，请稍后重试"
+    content = build_notification_content("2026-12-01", "签到",
+                                         [SiteResult("测试站", message, False, False, "queue_full")],
+                                         1, [1], [1])
+    titles = [block.title or "" for block in content.blocks[3:-1]]
+    assert titles == [message.removeprefix("签到失败，")]
