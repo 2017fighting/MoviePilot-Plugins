@@ -22,6 +22,7 @@ _UNCONFIRMED_RESULT = (r"未确认(?:到)?签到(?:结果|成功状态)|接口�
 # 「解盾服务异常」必须在首位：登录失效规则会抢先匹配 unauthorized 与 token 字样，防护规则会抢先匹配 Cloudflare 字样；
 # 带错误码的结果在 _failure_reason 里直接归入，不依赖文案。
 _FAILURE_RULES = (
+    # 仅兜底旧历史文案：带错误码的结果在 _failure_reason 里已先按 code 直接归「解盾服务异常」，不再走到这条规则。
     (SOLVE_SERVICE_FAILURE, r"解盾服务"),
     ("站点配置缺失", rf"(?:未配置|未填写|未设置|未提供|缺少)[^；;]*(?:站点(?:地址|信息)|{_CREDENTIAL})|"
                  rf"(?:站点(?:地址|信息)|{_CREDENTIAL})(?:为空|未配置|缺失|未填写)"),

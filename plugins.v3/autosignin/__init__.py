@@ -20,7 +20,7 @@ from app.sdk.plugin import _PluginBase
 from app.plugins.autosignin.notification import build_notification_content
 from app.plugins.autosignin.result import (SiteResult, TURNSTILE_UNSUPPORTED_CODE, detect_turnstile_shape,
                                           has_login_evidence, has_login_form, has_signin_evidence,
-                                          is_challenge_page, merge_failure_messages, failure_is_transient)
+                                          is_challenge_page, merge_failure_messages, solve_failure_is_transient)
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
@@ -1766,8 +1766,8 @@ class AutoSignIn(_PluginBase):
                 solve_failure = bool(s.code) and not s.completed
                 if solve_failure:
                     logger.warning(f"站点 {site_name} 解盾失败 code={s.code}，"
-                                   f"{'下轮重试' if failure_is_transient(s.code) else '不重试，需修改配置或联系运维'}")
-                    if failure_is_transient(s.code) and site_id not in retry_sites:
+                                   f"{'下轮重试' if solve_failure_is_transient(s.code) else '不重试，需修改配置或联系运维'}")
+                    if solve_failure_is_transient(s.code) and site_id not in retry_sites:
                         retry_sites.append(site_id)
                 elif not s.completed:
                     retry_sites.append(site_id)
@@ -1801,7 +1801,7 @@ class AutoSignIn(_PluginBase):
 
             if not self._retry_keyword:
                 # 没设置重试关键词则重试已选站点；解盾的持久类失败仍不重试。
-                persistent_ids = {site.get("id") for site, s in zip(do_sites, status) if s.code and not failure_is_transient(s.code)}
+                persistent_ids = {site.get("id") for site, s in zip(do_sites, status) if s.code and not solve_failure_is_transient(s.code)}
                 retry_sites = [site_id for site_id in selected_site_ids if site_id not in persistent_ids]
             logger.debug(f"下次{type_str}重试站点 {retry_sites}")
 

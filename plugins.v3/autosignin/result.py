@@ -435,8 +435,12 @@ def find_turnstile_form(source: str, page_url: Optional[str] = None) -> Optional
     detection = detect_turnstile_shape(source, page_url)
     return detection.form if detection else None
 
-def failure_is_transient(code: str) -> bool:
-    """按解盾服务的错误码判定失败是否为瞬时类：瞬时类进重试，持久类（配置错误、能力不支持）不进。"""
+def solve_failure_is_transient(code: str) -> bool:
+    """
+    按解盾失败的结果码判定是否为瞬时类：瞬时类进重试，持久类不进。
+
+    只认 TRANSIENT_CODES 里的解盾服务码；插件本地核对码（proxy_mismatch 等）与未知码一律按持久类处理。
+    """
     return str(code or "").strip() in TRANSIENT_CODES
 
 

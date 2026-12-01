@@ -496,9 +496,9 @@ def test_direct_site_accepts_direct_echo_and_rejects_proxy_echo(monkeypatch, clo
 def test_proxy_mismatch_is_persistent_and_goes_to_solve_service_category():
     """出口不一致是持久类：不进重试；通知归「解盾服务异常」。重试列表的真实分流由 test_failure_categories 覆盖。"""
     from app.plugins.autosignin.notification import build_notification_content
-    from app.plugins.autosignin.result import failure_is_transient
+    from app.plugins.autosignin.result import solve_failure_is_transient
 
-    assert failure_is_transient("proxy_mismatch") is False
+    assert solve_failure_is_transient("proxy_mismatch") is False
     failure = SiteResult("测试站", "签到失败，Turnstile 解盾出口与本次请求的代理不一致，已丢弃解盾结果", False, code="proxy_mismatch")
     content = build_notification_content("2026-12-01", "签到", [failure], 1, [], [1])
     assert [(block.title, block.text) for block in content.blocks[3:-1]] == [("解盾服务异常", "测试站")]

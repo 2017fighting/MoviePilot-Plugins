@@ -10,7 +10,7 @@ import pytest
 
 from app.plugins.autosignin import AutoSignIn
 from app.plugins.autosignin.notification import build_notification_content
-from app.plugins.autosignin.result import SiteResult, failure_is_transient
+from app.plugins.autosignin.result import SiteResult, solve_failure_is_transient
 
 
 def _run_signin(plugin, monkeypatch, results, retry_keyword="错误|失败", auto_cf=0, rich=False):
@@ -189,13 +189,13 @@ def test_solve_service_notification_hides_code_and_only_logs_it(monkeypatch, cod
 ])
 def test_turnstile_failure_codes_split_into_transient_and_persistent(code, expected):
     """瞬时类只认解盾服务码（契约 retryable 与宿主本地可重试码）；配置、能力边界、本地核对与未知码均为持久类。"""
-    assert failure_is_transient(code) is expected
+    assert solve_failure_is_transient(code) is expected
 
 
 def test_solve_failure_transient_only_accepts_string_codes():
     """入参做 strip，非字符串按空码处理为持久类，不会因异常类型炸掉重试分流。"""
-    assert failure_is_transient("  queue_full  ") is True
-    assert failure_is_transient(0) is False and failure_is_transient(None) is False
+    assert solve_failure_is_transient("  queue_full  ") is True
+    assert solve_failure_is_transient(0) is False and solve_failure_is_transient(None) is False
 
 
 # 解盾失败的真实文案由 08 票定义；这里故意用最坏文案验证优先级：登录失效规则会抢先匹配
