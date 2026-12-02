@@ -2138,7 +2138,9 @@ class AutoSignIn(_PluginBase):
             if res is None:
                 return cls.__turnstile_failure(site, "无法打开签到页")
             if res.status_code != 200:
-                return cls.__turnstile_failure(site, f"状态码：{res.status_code}！")
+                # 状态码只进日志：文案带 429 会被通知归到「频率受限」，而这是 Turnstile 分支自己的探测失败。
+                logger.warn(f"{site} Turnstile 探测失败：status={res.status_code}")
+                return cls.__turnstile_failure(site, "Turnstile 探测请求被站点拒绝", "probe_http_error")
             if is_challenge_page(res.text):
                 return cls.__turnstile_failure(site, "签到页被 Cloudflare 挑战，请打开站点浏览器仿真")
             if not has_login_evidence(res.text):
@@ -2163,7 +2165,14 @@ class AutoSignIn(_PluginBase):
             if post_res is None:
                 return cls.__turnstile_failure(site, "签到提交无响应")
             if post_res.status_code != 200:
-                return cls.__turnstile_failure(site, f"签到提交状态码：{post_res.status_code}！")
+                # POST 撞 cookie 版盾：带 cf-mitigated 头说明是 Cloudflare 拦下了提交，插件不接 /clearance/from-response，
+                # 只能提示打开浏览器仿真；状态码只进日志，文案不带 429。
+                mitigated = (getattr(post_res, "headers", None) or {}).get("cf-mitigated", "")
+                logger.warn(f"{site} Turnstile 签到提交失败：status={post_res.status_code} cf-mitigated={mitigated or '-'}")
+                if mitigated.lower() == "challenge":
+                    return cls.__turnstile_failure(site, "签到提交被 Cloudflare 挑战，本插件不支持，请打开浏览器仿真",
+                                                   "submit_challenged")
+                return cls.__turnstile_failure(site, "签到提交被站点拒绝", "submit_http_error")
             # 提交后用同一 session 回读确认，GET 无副作用。
             confirm = session.get_res(url=res.url)
             if confirm is not None and has_signin_evidence(confirm.text):
@@ -2247,6 +2256,13 @@ class AutoSignIn(_PluginBase):
             return "Turnstile 解盾服务未返回有效结果，请稍后重试"
         if code == "confirm_failed":
             return "Turnstile 签到已提交但未确认到签到成功状态"
+        # Turnstile 分支自己的请求被站点拒绝；状态码只进日志。
+        if code == "probe_http_error":
+            return "Turnstile 探测请求被站点拒绝，请稍后重试或打开站点浏览器仿真"
+        if code == "submit_challenged":
+            return "签到提交被 Cloudflare 挑战，本插件不支持，请打开浏览器仿真"
+        if code == "submit_http_error":
+            return "签到提交被站点拒绝，请稍后重试或打开站点浏览器仿真"
         if code == "unsupported_challenge":
             return "Turnstile 解盾服务不支持该站构建，请联系运维"
         if code == TURNSTILE_UNSUPPORTED_CODE:

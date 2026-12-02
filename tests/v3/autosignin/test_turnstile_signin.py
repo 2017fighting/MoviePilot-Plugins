@@ -141,6 +141,38 @@ def test_unconfirmed_readback_is_not_success(monkeypatch, cloudflare):
     factory.return_value.close.assert_called_once()
 
 
+@pytest.mark.parametrize("status,stage", [
+    pytest.param(429, "探测", id="probe-429"),
+    pytest.param(503, "探测", id="probe-5xx"),
+])
+def test_probe_http_error_carries_code_without_status_text(monkeypatch, cloudflare, status, stage):
+    """探测撞非 200 时带 code 归「解盾服务异常」，文案不写状态码，不会被 HTTP 429 规则抢走。"""
+    _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM, status=status)])
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+    assert not result.completed and result.code == "probe_http_error"
+    assert "签到失败" in result.message and str(status) not in result.message
+    assert "429" not in result.message
+    cloudflare.solve_turnstile.assert_not_called()
+
+
+@pytest.mark.parametrize("mitigated,code,hint", [
+    pytest.param("challenge", "submit_challenged", "签到提交被 Cloudflare 挑战"),
+    pytest.param(None, "submit_http_error", "签到提交被站点拒绝"),
+])
+def test_submit_http_error_distinguishes_cloudflare_challenge(monkeypatch, cloudflare, mitigated, code, hint):
+    """POST 撞 429：带 cf-mitigated=challenge 报「提交被 Cloudflare 挑战」，否则报提交失败；文案都不含 429。"""
+    submit = _response("", status=429)
+    submit.headers = {"cf-mitigated": mitigated} if mitigated else {}
+    _requests(monkeypatch, [_response(_LOGIN + _FORM), _response(_LOGIN + _FORM)], posts=[submit])
+    result = AutoSignIn._AutoSignIn__signin_base({"name": "测试站", "url": "https://pt.example/", "cookie": "uid=1",
+                                                  "ua": "site-ua", "timeout": 60, "render": False, "proxy": False})
+    assert not result.completed and result.code == code
+    assert hint in result.message and "429" not in result.message
+    from app.plugins.autosignin.notification import _failure_reason
+    assert _failure_reason(result) == "解盾服务异常"
+
+
 def test_solve_failure_is_visible_with_code(monkeypatch, cloudflare):
     """解盾失败时结果可见并带服务错误码，不提交、不判成功。"""
     cloudflare.solve_turnstile = Mock(return_value=_solved(ok=False, code="unauthorized", retryable=False))

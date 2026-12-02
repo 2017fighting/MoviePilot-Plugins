@@ -329,6 +329,10 @@ _REASON_CASES = [
     ("cloudflare_rejected", "请稍后重试"),
     ("internal_error", "请稍后重试"),
     ("invalid_response", "请稍后重试"),
+    # Turnstile 分支自己的探测 / 提交被站点拒绝；文案按 ADR 0002 D6，不带状态码。
+    ("probe_http_error", "探测请求被站点拒绝"),
+    ("submit_challenged", "签到提交被 Cloudflare 挑战"),
+    ("submit_http_error", "签到提交被站点拒绝"),
 ]
 
 
@@ -340,7 +344,7 @@ def test_solve_failure_reason_is_specific_per_code(code, hint):
     reason = AutoSignIn._AutoSignIn__turnstile_reason(code)
     assert hint in reason, reason
     assert reason != "Turnstile 解盾失败"
-    assert reason.startswith("Turnstile") or reason.startswith("该站") or reason.startswith("签到页")
+    assert reason.startswith(("Turnstile", "该站", "签到页", "签到提交"))
 
 
 @pytest.mark.parametrize("code,hint", _REASON_CASES)
