@@ -23,6 +23,16 @@ CHALLENGE_BODY_MARKERS = (
 )
 
 
+# cfsolve 服务声明 retryable=true 的错误码（契约 §10）：原样重发有可能成功。
+# 宿主门面在服务不可达、响应非 JSON 时本地生成的可重试码同样属于瞬时类。
+# 其余码（配置错误、未配置、能力边界、需要改配置才能通过）一律视为持久类，不进重试。
+TRANSIENT_CODES = frozenset({
+    "queue_full", "queue_timeout", "internal_error", "upstream_unreachable",
+    "cloudflare_rejected", "shutting_down", "solve_timeout",
+    "service_unreachable", "invalid_response",
+})
+
+
 class SiteResult(NamedTuple):
     """分别保留请求动作的完成状态与登录证据，登录保号不能冒充签到。"""
 
@@ -30,7 +40,7 @@ class SiteResult(NamedTuple):
     message: str
     success: bool
     logged_in: bool = False
-    # 非空表示这是 Turnstile 分支的失败，并携带解盾服务的错误码；空串表示与 Turnstile 无关。
+    # 非空表示这是 Turnstile 分支的失败，并携带解盾服务的错误码；决定登录回退、重试与通知分类。
     code: str = ""
 
     @property
@@ -106,6 +116,10 @@ def find_turnstile_form(source: str, page_url: Optional[str] = None) -> Optional
                 hidden_inputs=hidden_inputs,
             )
     return None
+
+def failure_is_transient(code: str) -> bool:
+    """按解盾服务的错误码判定失败是否为瞬时类：瞬时类进重试，持久类（配置错误、能力不支持）不进。"""
+    return str(code or "").strip() in TRANSIENT_CODES
 
 
 def merge_failure_messages(*messages: str) -> str:
