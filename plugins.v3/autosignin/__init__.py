@@ -1,4 +1,5 @@
 import re
+import time
 import traceback
 from datetime import datetime, timedelta
 from multiprocessing.dummy import Pool as ThreadPool
@@ -17,8 +18,9 @@ from app.sdk.network import SitesHelper
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.plugins.autosignin.notification import build_notification_content
-from app.plugins.autosignin.result import (SiteResult, has_login_evidence, has_login_form, has_signin_evidence,
-                                          is_challenge_page, merge_failure_messages)
+from app.plugins.autosignin.result import (SiteResult, TURNSTILE_UNSUPPORTED_CODE, detect_turnstile_shape,
+                                          has_login_evidence, has_login_form, has_signin_evidence,
+                                          is_challenge_page, merge_failure_messages, solve_failure_is_transient)
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
@@ -40,7 +42,7 @@ class AutoSignIn(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "3.0.18"
+    plugin_version = "3.0.19"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -62,6 +64,15 @@ class AutoSignIn(_PluginBase):
     _RANDOM_EXECUTIONS = 2
     _RANDOM_BEGIN_HOUR = 9
     _RANDOM_END_HOUR = 23
+
+    # Turnstile 签到：单站总时长下限（秒），与天空、 opener 等复杂处理器同式；实际预算随站点超时放宽。
+    _TURNSTILE_MIN_BUDGET = 90
+    # 解盾服务把单次解盾钳制在 35 s 以上，剩余预算低于它时发起解盾也只会超时。
+    _TURNSTILE_MIN_REMAINING = 35
+    # 单次解盾上限（秒），取剩余预算与该值的较小者。
+    _TURNSTILE_SOLVE_LIMIT = 90
+    # 可重试类失败原样重发的最多次数。
+    _TURNSTILE_MAX_RESENDS = 1
 
     # 定时器
     _scheduler: Optional[BackgroundScheduler] = None
@@ -1686,8 +1697,9 @@ class AutoSignIn(_PluginBase):
                     continue
                 result = reused[str(site.get("id"))]
                 logged_in = bool(result.get("success") or result.get("logged_in"))
+                # 复用签到结果时带上解盾错误码，登录任务的重试分类与签到轮次保持一致。
                 status.append(SiteResult(site.get("name"), "登录成功（签到任务已确认）" if logged_in else result["message"],
-                                         logged_in, logged_in))
+                                         logged_in, logged_in, "" if logged_in else result.get("code", "")))
 
         if status:
             logger.info(f"站点{type_str}任务完成！")
@@ -1737,7 +1749,9 @@ class AutoSignIn(_PluginBase):
                 site_name = s[0]
                 # ThreadPool.map 保持输入顺序，直接绑定 ID，兼容同名和自定义站点。
                 site_id = site.get("id")
-                results[str(site_id)] = {"success": s.success, "message": s.message, "logged_in": s.logged_in}
+                # 一并保留解盾错误码，后续轮次才能区分上次失败是瞬时类还是持久类；旧结果没有该字段时记为空串。
+                results[str(site_id)] = {"success": s.success, "message": s.message, "logged_in": s.logged_in,
+                                         "code": getattr(s, "code", "")}
 
                 if site_id not in reused_ids and not s.logged_in and 'Cookie已失效' in s.message and site_id in builtin_site_ids:
                     # 触发自动登录插件登录
@@ -1748,9 +1762,16 @@ class AutoSignIn(_PluginBase):
                                                      "action": "site_refresh"
                                                  })
                 # 记录本次命中重试关键词的站点
-                if not s.completed:
+                # 解盾失败按错误码分两类：瞬时类进重试，持久类（配置错误、能力不支持）不进，命中关键词也不重试。
+                solve_failure = bool(s.code) and not s.completed
+                if solve_failure:
+                    logger.warning(f"站点 {site_name} 解盾失败 code={s.code}，"
+                                   f"{'下轮重试' if solve_failure_is_transient(s.code) else '不重试，需修改配置或联系运维'}")
+                    if solve_failure_is_transient(s.code) and site_id not in retry_sites:
+                        retry_sites.append(site_id)
+                elif not s.completed:
                     retry_sites.append(site_id)
-                if self._retry_keyword:
+                if self._retry_keyword and not solve_failure:
                     if site_id:
                         match = re.search(self._retry_keyword, s[1])
                         if match:
@@ -1779,8 +1800,9 @@ class AutoSignIn(_PluginBase):
                     failed_msg.append(s)
 
             if not self._retry_keyword:
-                # 没设置重试关键词则重试已选站点
-                retry_sites = selected_site_ids
+                # 没设置重试关键词则重试已选站点；解盾的持久类失败仍不重试。
+                persistent_ids = {site.get("id") for site, s in zip(do_sites, status) if s.code and not solve_failure_is_transient(s.code)}
+                retry_sites = [site_id for site_id in selected_site_ids if site_id not in persistent_ids]
             logger.debug(f"下次{type_str}重试站点 {retry_sites}")
 
             # 存入历史
@@ -1930,7 +1952,8 @@ class AutoSignIn(_PluginBase):
                     api_result.message.replace("模拟登录失败", "签到失败", 1),
                     False, api_result.logged_in,
                 )
-        if not result.completed and api_result is None and (
+        # 解盾失败时站点 Cookie 仍有效，登录回退只会盖掉配置错误且修好后不自愈；带错误码的结果跳过回退。
+        if not result.completed and api_result is None and not result.code and (
                 not getattr(site_module, "signin_is_login", False)
                 or self._api_login_preferred(site_info, site_module, "login")):
             # 签到入口可能不存在或未包含用户导航，另行访问首页/登录接口确认保号访问。
@@ -2019,12 +2042,240 @@ class AutoSignIn(_PluginBase):
             if has_signin_evidence(page_source):
                 logger.info(f"{site} 签到成功，已确认站点返回的签到状态")
                 return SiteResult(site, "签到成功", True, True)
+            detection = detect_turnstile_shape(page_source, checkin_url)
+            if detection:
+                if detection.code:
+                    # 有 Turnstile 但该站形态不支持（渲染型取不到 sitekey、门控型、关闭隐藏字段）：不解盾，明确报错。
+                    return AutoSignIn.__turnstile_failure(site, detection.reason, detection.code)
+                if render:
+                    # 页面源码是 DOM 序列化读不到 token，且会话已关闭，浏览器仿真不能代提交。
+                    return AutoSignIn.__turnstile_failure(site, "浏览器仿真不能代提交 Turnstile 签到")
+                # 签到表单内有 Turnstile（容器型或脚本显式渲染型）：按解盾身份重新探测、解 token、提交并回读确认。
+                return AutoSignIn.__turnstile_signin(site_info, checkin_url)
             logger.info(f"{site} 登录成功，签到未确认")
             return SiteResult(site, "登录成功，签到未确认", False, True)
         except Exception as e:
             logger.warn("%s 签到失败：%s" % (site, str(e)))
             traceback.print_exc()
             return SiteResult(site, f"签到失败：{str(e)}！", False)
+
+    @classmethod
+    def __cloudflare_facade(cls) -> Any:
+        """惰性获取宿主 cfsolve 门面（app.sdk.cloudflare）；不可用时返回 None。"""
+        try:
+            from app.sdk import cloudflare
+            return cloudflare
+        except Exception as e:
+            logger.debug(f"宿主未提供 cfsolve 门面，Turnstile 签到不可用：{str(e)}")
+            return None
+
+    @classmethod
+    def __solve_identity(cls, cloudflare: Any, site: str) -> Tuple[Optional[str], Optional[SiteResult]]:
+        """
+        查询解盾身份的 User-Agent，失败时返回带错误码的失败结果而不是把原因折叠掉。
+
+        优先走门面的 query_identity()（CfSolveResult：成功带 user_agent，失败带 code 与 retryable），
+        插件据此区分「配置问题」与「解盾服务不可达」；老宿主门面没有该入口时退回 identity()，
+        失败只能统一记为 identity_unavailable（持久类：无法排除配置问题，不进重试）。
+
+        :return: (解盾身份 UA, None) 或 (None, 失败结果)
+        """
+        query = getattr(cloudflare, "query_identity", None)
+        user_agent = ""
+        if query is None:
+            identity = cloudflare.identity() if cloudflare else None
+            user_agent = str(getattr(identity, "user_agent", "") or "")
+            code = "identity_unavailable"
+        else:
+            result = query()
+            if getattr(result, "ok", False):
+                user_agent = str(getattr(result, "user_agent", "") or "")
+            code = str(getattr(result, "code", "") or "") or "identity_unavailable"
+            logger.debug(f"{site} Turnstile 解盾身份查询：ok={bool(user_agent)} code={code or '-'} "
+                         f"request_id={getattr(result, 'request_id', '') or '-'}")
+        if user_agent:
+            return user_agent, None
+        return None, cls.__turnstile_failure(site, cls.__turnstile_reason(code), code)
+
+    @classmethod
+    def __turnstile_failure(cls, site: str, reason: str, code: str = "") -> SiteResult:
+        """Turnstile 分支失败：code 只进日志，文案不含服务端错误码原文。"""
+        if code:
+            logger.warn(f"{site} Turnstile 签到失败：{reason}（code={code}）")
+        else:
+            logger.warn(f"{site} Turnstile 签到失败：{reason}")
+        return SiteResult(site, f"签到失败，{reason}", False, False, code)
+
+    @classmethod
+    def __turnstile_signin(cls, site_info: CommentedMap, checkin_url: str) -> SiteResult:
+        """
+        Turnstile 签到（容器型或脚本显式渲染型）：探测 GET → 解 token → 提交 → 回读确认，
+        全程同一 session、同一解盾身份、同一代理。
+
+        站点开了浏览器仿真时页面源码是 DOM 序列化读不到 token，且会话已关闭，直接报不支持。
+        """
+        site = site_info.get("name")
+        if site_info.get("render"):
+            return cls.__turnstile_failure(site, "浏览器仿真不能代提交 Turnstile 签到")
+        cloudflare = cls.__cloudflare_facade()
+        identity, identity_failure = cls.__solve_identity(cloudflare, site)
+        if identity_failure is not None:
+            # 配置问题 / 服务不可达 / profile 未知：带 code 返回，由 signin_site 跳过登录回退，重试按瞬时 / 持久分类。
+            return identity_failure
+        # 预算覆盖探测、解盾、提交与回读；至少留出一次请求余量。
+        timeout = site_info.get("timeout") or 60
+        budget = max(cls._TURNSTILE_MIN_BUDGET, int(timeout) + 30)
+        deadline = time.monotonic() + budget
+        proxy = cloudflare.proxy_url(use_proxy=site_info.get("proxy"), proxies=settings.PROXY)
+        # 与宿主 cfsolve._requests_proxies 同语义：直连时显式声明两个空代理项，请求库才不会拿 HTTPS_PROXY / HTTP_PROXY 环境变量
+        # 去填，站点「不使用代理」是用户的明确选择，不能被环境代理反转。
+        proxies = {"http": None, "https": None} if proxy == "direct" else {"http": proxy, "https": proxy}
+        # 探测与后续提交、回读共用一个 session，UA 必须是解盾身份。
+        session = RequestUtils(cookies=site_info.get("cookie"), ua=identity, proxies=proxies,
+                               use_session=True, timeout=timeout)
+        try:
+            res = session.get_res(url=checkin_url)
+            if res is None:
+                return cls.__turnstile_failure(site, "无法打开签到页")
+            if res.status_code != 200:
+                # 状态码只进日志：文案带 429 会被通知归到「频率受限」，而这是 Turnstile 分支自己的探测失败。
+                logger.warn(f"{site} Turnstile 探测失败：status={res.status_code}")
+                return cls.__turnstile_failure(site, "Turnstile 探测请求被站点拒绝", "probe_http_error")
+            if is_challenge_page(res.text):
+                return cls.__turnstile_failure(site, "签到页被 Cloudflare 挑战，请打开站点浏览器仿真")
+            if not has_login_evidence(res.text):
+                return cls.__turnstile_failure(site, "未识别到登录状态")
+            if has_signin_evidence(res.text):
+                logger.info(f"{site} 今日已签到，无需提交 Turnstile")
+                return SiteResult(site, "签到成功", True, True)
+            detection = detect_turnstile_shape(res.text, res.url)
+            if detection is None:
+                return cls.__turnstile_failure(site, "未定位到签到表单内的 Turnstile")
+            if detection.code:
+                # 探测页与首次读取的形态不一致（如站点按会话轮换）：同样明确报不支持，不解盾。
+                return cls.__turnstile_failure(site, detection.reason, detection.code)
+            form = detection.form
+            token, solve_failure = cls.__turnstile_solve(cloudflare, site, res, form, proxy, deadline, identity)
+            if solve_failure is not None:
+                return solve_failure
+            # 站点在 GET 时轮换的会话 cookie 以响应为准，再 POST。
+            session.update_cookies(res.cookies.get_dict() if res.cookies else {})
+            data = {**form.hidden_inputs, form.response_field: token}
+            post_res = session.post_res(url=form.form_action, data=data)
+            if post_res is None:
+                return cls.__turnstile_failure(site, "签到提交无响应")
+            if post_res.status_code != 200:
+                # POST 撞 cookie 版盾：带 cf-mitigated 头说明是 Cloudflare 拦下了提交，插件不接 /clearance/from-response，
+                # 只能提示打开浏览器仿真；状态码只进日志，文案不带 429。
+                mitigated = (getattr(post_res, "headers", None) or {}).get("cf-mitigated", "")
+                logger.warn(f"{site} Turnstile 签到提交失败：status={post_res.status_code} cf-mitigated={mitigated or '-'}")
+                if mitigated.lower() == "challenge":
+                    return cls.__turnstile_failure(site, "签到提交被 Cloudflare 挑战，本插件不支持，请打开浏览器仿真",
+                                                   "submit_challenged")
+                return cls.__turnstile_failure(site, "签到提交被站点拒绝", "submit_http_error")
+            # 提交后用同一 session 回读确认，GET 无副作用。
+            confirm = session.get_res(url=res.url)
+            if confirm is not None and has_signin_evidence(confirm.text):
+                logger.info(f"{site} Turnstile 签到成功，已回读确认")
+                return SiteResult(site, "签到成功", True, True)
+            return cls.__turnstile_failure(site, "提交后未确认到签到成功状态", "confirm_failed")
+        except Exception as e:
+            logger.warn("%s Turnstile 签到失败：%s" % (site, str(e)))
+            traceback.print_exc()
+            return cls.__turnstile_failure(site, str(e))
+        finally:
+            session.close()
+
+    @classmethod
+    def __turnstile_solve(cls, cloudflare: Any, site: str, res: Any, form: Any, proxy: str,
+                          deadline: float, identity: str) -> Tuple[Optional[str], Optional[SiteResult]]:
+        """
+        按剩余预算解 token；可重试类失败最多原样重发一次。
+
+        :return: (token, None) 表示解出 token；("", 失败结果) 表示本次失败，失败结果带错误码
+        """
+        for _ in range(cls._TURNSTILE_MAX_RESENDS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining < cls._TURNSTILE_MIN_REMAINING:
+                return "", cls.__turnstile_failure(site, f"单站签到超时（剩余预算不足 {cls._TURNSTILE_MIN_REMAINING} 秒）")
+            result = cloudflare.solve_turnstile(
+                res.url, html=res.text, sitekey=form.sitekey, action=form.action or None, cdata=form.cdata or None,
+                response_field_name=form.response_field, proxy=proxy,
+                timeout=int(min(remaining, cls._TURNSTILE_SOLVE_LIMIT)),
+            )
+            if getattr(result, "ok", False):
+                if getattr(result, "user_agent", None) != identity:
+                    return "", cls.__turnstile_failure(site, "解盾身份与本次请求不一致，已丢弃 token", "identity_mismatch")
+                proxy_host = str(getattr(result, "proxy_host", "") or "").strip()
+                # 服务回显的出口必须与本次解析出的代理一致（去凭据后比 host:port）；老版服务不回显时放行。
+                if proxy_host and proxy_host != cls.__proxy_host_of(proxy):
+                    logger.warn(f"{site} Turnstile 解盾出口不一致：service={proxy_host} request={cls.__proxy_host_of(proxy)}"
+                                f" request_id={getattr(result, 'request_id', '') or '-'}")
+                    return "", cls.__turnstile_failure(site, cls.__turnstile_reason("proxy_mismatch"), "proxy_mismatch")
+                token = getattr(getattr(result, "turnstile", None), "token", "")
+                if not token:
+                    return "", cls.__turnstile_failure(site, "解盾服务未返回 token", "empty_token")
+                return token, None
+            code = getattr(result, "code", "") or ""
+            request_id = getattr(result, "request_id", "") or ""
+            logger.warn(f"{site} Turnstile 解盾失败：code={code or 'unknown'} request_id={request_id or '-'}")
+            if not getattr(result, "retryable", False) or getattr(result, "retry_with", "none") != "same_request":
+                return "", cls.__turnstile_failure(site, cls.__turnstile_reason(code), code)
+        return "", cls.__turnstile_failure(site, cls.__turnstile_reason(code, exhausted=True), code)
+
+    @staticmethod
+    def __proxy_host_of(proxy: str) -> Optional[str]:
+        """与宿主 cfsolve._strip_credentials 同式：去掉代理串里的凭据，只留协议、主机与端口。"""
+        scheme, separator, rest = (proxy or "").partition("://")
+        if not separator:
+            return proxy or ""
+        _, _, host_port = rest.rpartition("@")
+        return f"{scheme}://{host_port}"
+
+    @staticmethod
+    def __turnstile_reason(code: str, exhausted: bool = False) -> str:
+        """把解盾服务错误码映射为不含 unauthorized / token / 429 字样的用户文案；配置类指向宿主 cfsolve 配置。"""
+        if code in {"queue_full", "queue_timeout", "shutting_down"}:
+            return "Turnstile 解盾服务繁忙" + ("，已重发一次仍未成功，请稍后重试" if exhausted else "，请稍后重试")
+        # 配置类：未配置、profile 未知、凭据 / 代理配置不对，都要改宿主配置才能通过。
+        if code == "not_configured":
+            return "Turnstile 签到需要宿主配置 cfsolve，请检查宿主 cfsolve 配置"
+        if code in {"unauthorized", "unknown_profile", "proxy_required", "invalid_proxy"}:
+            return "Turnstile 解盾服务配置错误，请检查宿主 cfsolve 配置"
+        # 老宿主门面只能拿到 identity()=None，分不清是未配置还是不可达，统一提示检查配置。
+        if code == "identity_unavailable":
+            return "Turnstile 解盾身份不可用，请检查宿主 cfsolve 配置"
+        if code in {"service_unreachable", "invalid_response"}:
+            return "Turnstile 解盾服务不可达，请稍后重试"
+        # 插件本地核对失败：解盾成功但身份 / 出口与本次请求不一致，或服务没给出 token。
+        if code == "identity_mismatch":
+            return "Turnstile 解盾身份与本次请求不一致，已丢弃解盾结果，请检查宿主 cfsolve 配置"
+        if code == "proxy_mismatch":
+            return "Turnstile 解盾出口与本次请求的代理不一致，已丢弃解盾结果，请检查站点代理与宿主 cfsolve 配置"
+        if code == "empty_token":
+            return "Turnstile 解盾服务未返回有效结果，请稍后重试"
+        if code == "confirm_failed":
+            return "Turnstile 签到已提交但未确认到签到成功状态"
+        # Turnstile 分支自己的请求被站点拒绝；状态码只进日志。
+        if code == "probe_http_error":
+            return "Turnstile 探测请求被站点拒绝，请稍后重试或打开站点浏览器仿真"
+        if code == "submit_challenged":
+            return "签到提交被 Cloudflare 挑战，本插件不支持，请打开浏览器仿真"
+        if code == "submit_http_error":
+            return "签到提交被站点拒绝，请稍后重试或打开站点浏览器仿真"
+        if code == "unsupported_challenge":
+            return "Turnstile 解盾服务不支持该站构建，请联系运维"
+        if code == TURNSTILE_UNSUPPORTED_CODE:
+            return "该站 Turnstile 形态暂不支持，请反馈给开发者"
+        if code == "challenge_page_not_cleared":
+            return "签到页被 Cloudflare 挑战，请打开站点浏览器仿真"
+        if code == "invalid_request":
+            return "Turnstile 签到请求构造错误，请反馈"
+        if code in {"payload_too_large", "not_found", "method_not_allowed"}:
+            return "Turnstile 解盾服务地址或版本不匹配"
+        if exhausted or code in {"solve_timeout", "upstream_unreachable", "cloudflare_rejected", "internal_error"}:
+            return "Turnstile 解盾失败" + ("，已重发一次仍未成功，请稍后重试" if exhausted else "，请稍后重试")
+        return "Turnstile 解盾失败"
 
     def login_site(self, site_info: CommentedMap) -> SiteResult:
         """

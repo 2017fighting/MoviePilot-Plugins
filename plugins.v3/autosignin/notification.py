@@ -9,6 +9,8 @@ from app.schemas.message import NotificationBlock, NotificationContent
 _DETAIL_LIMIT = 160
 _NAME_LIMIT = 60
 _LOGIN_FAILURE = "Cookie / Token / 登录状态异常"
+# Turnstile 分支的失败按解盾服务的错误码归类，code 与 request_id 只进日志，文案不带 unauthorized / token / 429 字样。
+SOLVE_SERVICE_FAILURE = "解盾服务异常"
 _UNCONFIRMED_LOGIN = r"未识别到登录状态|未确认(?:到)?登录状态"
 # CSRF token 是页面提交参数，不是登录凭据，不能因同含 Token 而归为登录失效。
 _CREDENTIAL = r"(?<![a-z_])(?:cookie|(?<!csrf-)token|authorization|api[-_]?key)"
@@ -17,7 +19,11 @@ _UNCONFIRMED_RESULT = (r"未确认(?:到)?签到(?:结果|成功状态)|接口�
                        r"签到(?:页)?状态未知|未返回可确认的结果|签到接口未返回明确的成功或重复签到结果")
 
 # 明确原因优先于泛化的登录证据缺失；404 可能只是签到入口不存在，不能拆散同类登录失败。
+# 「解盾服务异常」必须在首位：登录失效规则会抢先匹配 unauthorized 与 token 字样，防护规则会抢先匹配 Cloudflare 字样；
+# 带错误码的结果在 _failure_reason 里直接归入，不依赖文案。
 _FAILURE_RULES = (
+    # 仅兜底旧历史文案：带错误码的结果在 _failure_reason 里已先按 code 直接归「解盾服务异常」，不再走到这条规则。
+    (SOLVE_SERVICE_FAILURE, r"解盾服务"),
     ("站点配置缺失", rf"(?:未配置|未填写|未设置|未提供|缺少)[^；;]*(?:站点(?:地址|信息)|{_CREDENTIAL})|"
                  rf"(?:站点(?:地址|信息)|{_CREDENTIAL})(?:为空|未配置|缺失|未填写)"),
     (_LOGIN_FAILURE, rf"{_CREDENTIAL}(?:登录(?:态|状态|信息)|格式)?(?:已|已经)?"
@@ -46,17 +52,20 @@ def _compact(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _failure_reason(message: str) -> str:
+def _failure_reason(message) -> str:
     """
     为通知摘要选择稳定的失败类别，不改写历史中的真实错误和重试依据。
 
+    带 Turnstile 错误码的结果直接归「解盾服务异常」，不按文案归类；其余仍按文案匹配。
     登录证据缺失不等于 Cookie 已失效，因此共用中性标题；明确防护、网络和页面错误仍独立分类。
     未知业务错误保留完整原因作分组键，不能因为展示截断或包含 Cookie 字样而误合并。
 
-    :param message: 站点执行结果中的原始失败文案
+    :param message: 站点执行结果中的原始失败文案，或带错误码的站点结果
     :return: 通知展示类别，无法识别时返回去重后的原始原因
     """
-    reason = re.sub(r"\s+", " ", merge_failure_messages(message)).strip()
+    if getattr(message, "code", ""):
+        return SOLVE_SERVICE_FAILURE
+    reason = re.sub(r"\s+", " ", merge_failure_messages(getattr(message, "message", message))).strip()
     key = re.sub(r"\s+", "", reason)
     for label, pattern in _FAILURE_RULES:
         if re.search(pattern, key, re.IGNORECASE):
@@ -76,7 +85,7 @@ def _group_results(rows: list, retry_ids: list) -> List[NotificationBlock]:
     """同一状态内按失败类别或成功原因归并，保留所有站点及各自重试标记。"""
     reasons: dict[str, list[str]] = {}
     for site_id, result in rows:
-        message = result.message if result.completed else _failure_reason(result.message)
+        message = result.message if result.completed else _failure_reason(result)
         reason = re.sub(r"\s+", " ", str(message)).strip()
         name = _compact(result.site_name, _NAME_LIMIT)
         if site_id in retry_ids:

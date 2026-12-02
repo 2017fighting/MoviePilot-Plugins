@@ -51,8 +51,8 @@ def history_plugin(monkeypatch):
 def day_records(day):
     """构造同一天的签到、登录状态与共享明细。"""
     return {
-        f"签到-{day:%Y-%m-%d}": {"do": [1], "retry": [], "results": {"1": {"success": True, "message": "签到成功", "logged_in": True}}},
-        f"登录-{day:%Y-%m-%d}": {"do": [2], "retry": [], "results": {"2": {"success": True, "message": "模拟登录成功", "logged_in": True}}},
+        f"签到-{day:%Y-%m-%d}": {"do": [1], "retry": [], "results": {"1": {"success": True, "message": "签到成功", "logged_in": True, "code": ""}}},
+        f"登录-{day:%Y-%m-%d}": {"do": [2], "retry": [], "results": {"2": {"success": True, "message": "模拟登录成功", "logged_in": True, "code": ""}}},
         f"{day.month}月{day.day}日": [
             {"site": "签到站", "status": "签到成功", "site_id": 1, "type": "签到", "success": True, "logged_in": True},
             {"site": "登录站", "status": "模拟登录成功", "site_id": 2, "type": "登录", "success": True, "logged_in": True},
@@ -179,10 +179,10 @@ def test_retry_and_forced_run_preserve_previous_days(history_plugin, type_str, s
 
     plugin._AutoSignIn__do(today, type_str, [site_id])
     assert storage[key] == {"do": [site_id], "retry": [site_id],
-                            "results": {str(site_id): {"success": False, "message": "请求失败", "logged_in": False}}}
+                            "results": {str(site_id): {"success": False, "message": "请求失败", "logged_in": False, "code": ""}}}
     plugin._AutoSignIn__do(today, type_str, [site_id])
     assert storage[key] == {"do": [site_id], "retry": [],
-                            "results": {str(site_id): {"success": True, "message": task.return_value.message, "logged_in": True}}}
+                            "results": {str(site_id): {"success": True, "message": task.return_value.message, "logged_in": True, "code": ""}}}
     plugin._AutoSignIn__do(today, type_str, [site_id])
     assert task.call_count == 2
     plugin._clean = True
@@ -273,7 +273,7 @@ def test_confirmed_login_is_preserved_without_becoming_signin_success(history_pl
 
     history = storage["签到-2026-10-02"]
     assert history["retry"] == ([1] if should_retry else [])
-    assert history["results"]["1"] == {"success": False, "logged_in": True, "message": "登录成功，签到未确认"}
+    assert history["results"]["1"] == {"success": False, "logged_in": True, "message": "登录成功，签到未确认", "code": ""}
     text = notify.call_args.kwargs["text"]
     assert "确认签到成功: 0" in text and "仅确认登录: 1" in text and "登录或访问失败: 0" in text
     assert "【签到站】登录成功，签到未确认" in text

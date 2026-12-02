@@ -10,7 +10,239 @@ import pytest
 
 from app.plugins.autosignin import AutoSignIn
 from app.plugins.autosignin.notification import build_notification_content
-from app.plugins.autosignin.result import SiteResult
+from app.plugins.autosignin.result import SiteResult, solve_failure_is_transient
+
+
+def _run_signin(plugin, monkeypatch, results, retry_keyword="错误|失败", auto_cf=0, rich=False):
+    """用替身站点驱动真实任务入口，返回保存的签到历史，供重试与优选断言。"""
+    plugin._notify = True
+    plugin._rich_notify = rich
+    plugin._clean = False
+    plugin._auto_cf = auto_cf
+    plugin._queue_cnt = 1
+    plugin._retry_keyword = retry_keyword
+    for method in ("post_message", "save_data", "update_config", "_clean_history"):
+        monkeypatch.setattr(plugin, method, Mock())
+    monkeypatch.setattr(plugin, "get_data", Mock(return_value=None))
+    monkeypatch.setattr(plugin, "_AutoSignIn__custom_sites", Mock(return_value=[]))
+    plugin.eventmanager = SimpleNamespace(send_event=Mock())
+    monkeypatch.setattr("app.plugins.autosignin.SitesHelper", lambda: SimpleNamespace(
+        get_indexers=lambda: [{"id": index, "name": result.site_name} for index, result in enumerate(results, 1)]))
+    monkeypatch.setattr(plugin, "signin_site", Mock(side_effect=lambda site: results[site["id"] - 1]))
+
+    history = plugin._AutoSignIn__do(datetime(2026, 12, 1), "签到", list(range(1, len(results) + 1)))
+
+    saved = next(call.kwargs["value"] for call in plugin.save_data.call_args_list
+                 if call.kwargs.get("key") == "签到-2026-12-01")
+    return history, saved
+
+
+def _sent_actions(plugin, action):
+    """提取插件发出的指定动作事件数量。"""
+    return sum(1 for call in plugin.eventmanager.send_event.call_args_list
+               if call.args[1].get("action") == action)
+
+
+def test_history_results_keep_turnstile_code_for_later_runs(monkeypatch):
+    """历史结果一并保留解盾错误码，后续轮次才能区分上次失败的类别；普通结果记为空串。"""
+    plugin = object.__new__(AutoSignIn)
+    results = [SiteResult("成功站", "签到成功", True, True),
+               SiteResult("失败站", "签到失败，状态码：503！", False),
+               SiteResult("解盾站", "签到失败，解盾服务配置错误，请检查设置", False, code="unauthorized")]
+    _, saved = _run_signin(plugin, monkeypatch, results)
+    assert [saved["results"][key] for key in ("1", "2", "3")] == [
+        {"success": True, "message": "签到成功", "logged_in": True, "code": ""},
+        {"success": False, "message": "签到失败，状态码：503！", "logged_in": False, "code": ""},
+        {"success": False, "message": "签到失败，解盾服务配置错误，请检查设置", "logged_in": False, "code": "unauthorized"},
+    ]
+
+
+@pytest.mark.parametrize("code,expected", [("unauthorized", []), ("queue_full", [1]), ("", [1])])
+def test_login_task_reuses_turnstile_code_from_signin_history(monkeypatch, code, expected):
+    """登录任务复用本轮签到结果时带上解盾错误码，重试分类与签到轮次一致，不重复访问站点。"""
+    plugin = object.__new__(AutoSignIn)
+    plugin._sign_sites = [1]
+    plugin._login_sites = [1]
+    data = {}
+    plugin._notify = True
+    plugin._rich_notify = False
+    plugin._clean = False
+    plugin._auto_cf = 0
+    plugin._queue_cnt = 1
+    plugin._retry_keyword = "错误|失败"
+    plugin._start_time = None
+    plugin._end_time = None
+    plugin.update_config = Mock()
+    plugin.post_message = Mock()
+    plugin.get_data = Mock(side_effect=lambda key=None: data.get(key) if key else [])
+    plugin.save_data = Mock(side_effect=lambda key, value: data.update({key: value}))
+    monkeypatch.setattr(plugin, "_AutoSignIn__custom_sites", Mock(return_value=[]))
+    failure = SiteResult("解盾站", "签到失败，解盾服务繁忙" if code else "签到失败，状态码：503！", False, code=code)
+    monkeypatch.setattr("app.plugins.autosignin.SitesHelper", lambda: SimpleNamespace(
+        get_indexers=lambda: [{"id": 1, "name": "解盾站"}]))
+    signin = Mock(return_value=failure)
+    login = Mock(return_value=SiteResult("解盾站", "模拟登录失败", False))
+    monkeypatch.setattr(plugin, "signin_site", signin)
+    monkeypatch.setattr(plugin, "login_site", login)
+
+    plugin.sign_in()
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    signin.assert_called_once()
+    login.assert_not_called()
+    assert data[f"签到-{today}"]["retry"] == ([] if code == "unauthorized" else [1])
+    assert data[f"登录-{today}"]["retry"] == expected
+    assert data[f"登录-{today}"]["results"]["1"]["code"] == code
+
+
+@pytest.mark.parametrize("code", ["queue_full", "queue_timeout", "internal_error", "upstream_unreachable",
+                                 "cloudflare_rejected", "shutting_down", "solve_timeout", "service_unreachable",
+                                 "invalid_response"])
+def test_transient_turnstile_failures_enter_retry_list(monkeypatch, code):
+    """临时故障下一轮 cron 自动重试该站点。"""
+    plugin = object.__new__(AutoSignIn)
+    failure = SiteResult("解盾站", "签到失败，解盾服务繁忙", False, code=code)
+    _, saved = _run_signin(plugin, monkeypatch, [SiteResult("成功站", "签到成功", True, True), failure])
+    assert saved["retry"] == [2]
+    assert saved["results"]["2"] == {"success": False, "message": failure.message, "logged_in": False, "code": code}
+
+
+@pytest.mark.parametrize("code", ["unauthorized", "unknown_profile", "proxy_required", "invalid_proxy",
+                                 "invalid_request", "payload_too_large", "not_found", "method_not_allowed",
+                                 "unsupported_challenge", "challenge_page_not_cleared", "not_configured",
+                                 "identity_unavailable", "proxy_mismatch", "identity_mismatch"])
+def test_persistent_turnstile_failures_stay_out_of_retry_list(monkeypatch, code):
+    """配置错误、身份 / 出口核对不过与能力不支持每轮重试只会白占线程，不进重试；真实原因仍保留在历史与通知。"""
+    plugin = object.__new__(AutoSignIn)
+    failure = SiteResult("解盾站", "签到失败，解盾服务配置错误，请检查设置", False, code=code)
+    _, saved = _run_signin(plugin, monkeypatch, [SiteResult("成功站", "签到成功", True, True), failure])
+    assert saved["retry"] == []
+    assert saved["results"]["2"]["message"] == failure.message
+    plugin.post_message.assert_called_once()
+    assert failure.message in plugin.post_message.call_args.kwargs["text"]
+
+
+@pytest.mark.parametrize("code,expected", [("queue_full", [1]), ("unauthorized", []), ("", [1])])
+def test_persistent_turnstile_failures_are_not_selected_by_retry_keyword(monkeypatch, code, expected):
+    """重试关键词命中默认的「失败」字样；持久类即使命中关键词也不进重试，普通失败不受影响。"""
+    plugin = object.__new__(AutoSignIn)
+    failure = SiteResult("解盾站", "签到失败，解盾服务繁忙" if code else "签到失败，状态码：503！", False, code=code)
+    _, saved = _run_signin(plugin, monkeypatch, [failure])
+    assert saved["retry"] == expected
+
+
+@pytest.mark.parametrize("code,expected_speedtests", [("queue_full", 0), ("unauthorized", 0), ("", 1)])
+def test_auto_cf_speedtest_excludes_turnstile_failures(monkeypatch, code, expected_speedtests):
+    """IP 优选换的是站点解析，与解盾服务故障无关；带错误码的失败不计入优选触发数量。"""
+    plugin = object.__new__(AutoSignIn)
+    failure = SiteResult("解盾站", "签到失败，解盾服务繁忙" if code else "签到失败，状态码：503！", False, code=code)
+    _, saved = _run_signin(plugin, monkeypatch, [failure], auto_cf=1)
+    assert _sent_actions(plugin, "cloudflare_speedtest") == expected_speedtests
+    assert saved["retry"] == ([] if code == "unauthorized" else [1])
+    assert all(call.args[1].get("action") != "site_refresh" for call in plugin.eventmanager.send_event.call_args_list)
+
+
+_FORBIDDEN_IN_SOLVE_NOTICE = ("unauthorized", "token", "429")
+
+
+@pytest.mark.parametrize("code", ["unauthorized", "unknown_profile", "queue_full", "unsupported_challenge"])
+def test_solve_service_notification_hides_code_and_only_logs_it(monkeypatch, code):
+    """通知只写「解盾服务异常」与文案，不含账号、令牌与状态码字样；错误码只进日志。"""
+    plugin = object.__new__(AutoSignIn)
+    logged = Mock()
+    # 宿主日志器不向根传播，直接在插件使用的日志入口上观察。
+    monkeypatch.setattr("app.plugins.autosignin.logger", SimpleNamespace(warning=logged, debug=Mock(), info=Mock()))
+    failure = SiteResult("解盾站", "签到失败，解盾服务繁忙" if code == "queue_full" else "签到失败，解盾服务配置错误，请检查设置",
+                         False, code=code)
+    _, _saved = _run_signin(plugin, monkeypatch, [failure], rich=True)
+
+    kwargs = plugin.post_message.call_args.kwargs
+    rich = kwargs["rich_content"]
+    rendered = "\n".join(f"{block.title or ''}\n{block.text or ''}" for block in rich.blocks)
+    # 纯文本保留原文且不含禁用字样；类别标题只出现在优化通知摘要里。
+    assert "【解盾站】" + failure.message in kwargs["text"]
+    assert code not in kwargs["text"] and code not in rendered
+    for text in (kwargs["text"], rendered):
+        assert all(word not in text.lower() for word in _FORBIDDEN_IN_SOLVE_NOTICE)
+    assert [(block.title, block.text) for block in rich.blocks[3:-1]] == [("解盾服务异常", "解盾站 ↻" if code == "queue_full" else "解盾站")]
+    # 原始结果不改写，错误码进日志供与服务端日志对齐。
+    assert failure.code == code
+    assert any(f"code={code}" in str(call.args[0]) for call in logged.call_args_list)
+
+
+
+# 契约 §10 的错误码表：retryable=true 的码与服务端可重试语义一致，其余为配置或能力边界类。
+@pytest.mark.parametrize("code,expected", [
+    ("queue_full", True), ("queue_timeout", True), ("internal_error", True),
+    ("upstream_unreachable", True), ("cloudflare_rejected", True), ("shutting_down", True),
+    ("solve_timeout", True),
+    # 宿主门面在服务不可达 / 非 JSON 时本地生成的可重试码；未配置属于要改配置，不入重试。
+    ("service_unreachable", True), ("invalid_response", True),
+    ("unauthorized", False), ("unknown_profile", False), ("proxy_required", False),
+    ("invalid_proxy", False), ("invalid_request", False), ("payload_too_large", False),
+    ("not_found", False), ("method_not_allowed", False), ("unsupported_challenge", False),
+    ("challenge_page_not_cleared", False), ("not_a_challenge_page", False),
+    ("clearance_submit_unknown", False), ("internal_storage_error", False), ("missing_set_cookies", False),
+    # 插件本地核对失败与老宿主门面的身份不可用：持久类。
+    ("not_configured", False), ("identity_unavailable", False), ("proxy_mismatch", False), ("identity_mismatch", False),
+    ("", False), (None, False),
+])
+def test_turnstile_failure_codes_split_into_transient_and_persistent(code, expected):
+    """瞬时类只认解盾服务码（契约 retryable 与宿主本地可重试码）；配置、能力边界、本地核对与未知码均为持久类。"""
+    assert solve_failure_is_transient(code) is expected
+
+
+def test_solve_failure_transient_only_accepts_string_codes():
+    """入参做 strip，非字符串按空码处理为持久类，不会因异常类型炸掉重试分流。"""
+    assert solve_failure_is_transient("  queue_full  ") is True
+    assert solve_failure_is_transient(0) is False and solve_failure_is_transient(None) is False
+
+
+# 解盾失败的真实文案由 08 票定义；这里故意用最坏文案验证优先级：登录失效规则会抢先匹配
+# unauthorized / token 字样，防护规则会抢先匹配 Cloudflare 字样，带 code 的结果必须先归新类别。
+@pytest.mark.parametrize("message", [
+    "签到失败，解盾服务配置错误，请检查设置",
+    "签到失败，cfsolve 配置错误（unauthorized）",
+    "签到失败，turnstile token 校验失败",
+    "签到失败，签到页被 Cloudflare 挑战，请打开站点浏览器仿真",
+    "签到失败，解盾服务繁忙（queue_full，HTTP 429）",
+])
+@pytest.mark.parametrize("code", ["unauthorized", "unknown_profile", "queue_full", "unsupported_challenge"])
+def test_turnstile_failure_goes_to_solve_service_category_before_other_rules(message, code):
+    """带错误码的失败先归「解盾服务异常」，不被登录失效、凭据或 Cloudflare 防护类抢走。"""
+    result = SiteResult("测试站", message, False, code=code)
+    content = build_notification_content("2026-12-01", "签到", [result], 1, [1], [1])
+    assert [(block.title, block.text) for block in content.blocks[3:-1]] == [
+        ("解盾服务异常", "测试站 ↻"),
+    ]
+    assert result.message == message and not result.completed
+
+
+def test_same_messages_without_code_keep_their_original_categories():
+    """普通失败仍按原文案分类；只有文案本身写明解盾服务的才按文案归入新类别。"""
+    results = [SiteResult("凭据站", "签到失败，cfsolve 配置错误（unauthorized）", False),
+               SiteResult("防护站", "签到失败，签到页被 Cloudflare 挑战，请打开站点浏览器仿真", False),
+               SiteResult("限流站", "签到失败，状态码：429！", False)]
+    content = build_notification_content("2026-12-01", "签到", results, 3, [], [1, 2, 3])
+    assert [(block.title, block.text) for block in content.blocks[3:-1]] == [
+        ("Cookie / Token / 登录状态异常", "凭据站"),
+        ("Cloudflare 防护验证失败", "防护站"),
+        ("站点访问频率受限（HTTP 429）", "限流站"),
+    ]
+
+
+def test_turnstile_failures_with_different_codes_share_one_group_but_keep_distinct_messages():
+    """不同错误码的解盾失败归入同一类别，全部站点保留，重试标记按重试列表。"""
+    results = [SiteResult("瞬时站", "签到失败，解盾服务繁忙", False, code="queue_full"),
+               SiteResult("配置站", "签到失败，解盾服务配置错误，请检查设置", False, code="unauthorized"),
+               SiteResult("成功站", "签到成功", True, True)]
+    content = build_notification_content("2026-12-01", "签到", results, 3, [1], [1, 2, 3])
+    assert [(block.title, block.text) for block in content.blocks[3:-1]] == [
+        ("解盾服务异常", "瞬时站 ↻、配置站"),
+        ("✅ 确认签到成功 · 1", None),
+        ("签到成功", "成功站"),
+    ]
+    assert content.blocks[1].title == "确认签到 1  ·  仅登录 0  ·  失败 2"
 
 
 @pytest.mark.parametrize("message", [
