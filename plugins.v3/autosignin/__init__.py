@@ -18,8 +18,8 @@ from app.sdk.network import SitesHelper
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.plugins.autosignin.notification import build_notification_content
-from app.plugins.autosignin.result import (SiteResult, find_turnstile_form, has_login_evidence, has_login_form,
-                                          has_signin_evidence, is_challenge_page, merge_failure_messages)
+from app.plugins.autosignin.result import (SiteResult, failure_is_transient, find_turnstile_form, has_login_evidence,
+                                          has_login_form, has_signin_evidence, is_challenge_page, merge_failure_messages)
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
@@ -1696,8 +1696,9 @@ class AutoSignIn(_PluginBase):
                     continue
                 result = reused[str(site.get("id"))]
                 logged_in = bool(result.get("success") or result.get("logged_in"))
+                # 复用签到结果时带上解盾错误码，登录任务的重试分类与签到轮次保持一致。
                 status.append(SiteResult(site.get("name"), "登录成功（签到任务已确认）" if logged_in else result["message"],
-                                         logged_in, logged_in))
+                                         logged_in, logged_in, "" if logged_in else result.get("code", "")))
 
         if status:
             logger.info(f"站点{type_str}任务完成！")
@@ -1747,7 +1748,9 @@ class AutoSignIn(_PluginBase):
                 site_name = s[0]
                 # ThreadPool.map 保持输入顺序，直接绑定 ID，兼容同名和自定义站点。
                 site_id = site.get("id")
-                results[str(site_id)] = {"success": s.success, "message": s.message, "logged_in": s.logged_in}
+                # 一并保留解盾错误码，后续轮次才能区分上次失败是瞬时类还是持久类；旧结果没有该字段时记为空串。
+                results[str(site_id)] = {"success": s.success, "message": s.message, "logged_in": s.logged_in,
+                                         "code": getattr(s, "code", "")}
 
                 if site_id not in reused_ids and not s.logged_in and 'Cookie已失效' in s.message and site_id in builtin_site_ids:
                     # 触发自动登录插件登录
@@ -1758,9 +1761,16 @@ class AutoSignIn(_PluginBase):
                                                      "action": "site_refresh"
                                                  })
                 # 记录本次命中重试关键词的站点
-                if not s.completed:
+                # 解盾失败按错误码分两类：瞬时类进重试，持久类（配置错误、能力不支持）不进，命中关键词也不重试。
+                solve_failure = bool(s.code) and not s.completed
+                if solve_failure:
+                    logger.warning(f"站点 {site_name} 解盾失败 code={s.code}，"
+                                   f"{'下轮重试' if failure_is_transient(s.code) else '不重试，需修改配置或联系运维'}")
+                    if failure_is_transient(s.code) and site_id not in retry_sites:
+                        retry_sites.append(site_id)
+                elif not s.completed:
                     retry_sites.append(site_id)
-                if self._retry_keyword:
+                if self._retry_keyword and not solve_failure:
                     if site_id:
                         match = re.search(self._retry_keyword, s[1])
                         if match:
@@ -1789,8 +1799,9 @@ class AutoSignIn(_PluginBase):
                     failed_msg.append(s)
 
             if not self._retry_keyword:
-                # 没设置重试关键词则重试已选站点
-                retry_sites = selected_site_ids
+                # 没设置重试关键词则重试已选站点；解盾的持久类失败仍不重试。
+                persistent_ids = {site.get("id") for site, s in zip(do_sites, status) if s.code and not failure_is_transient(s.code)}
+                retry_sites = [site_id for site_id in selected_site_ids if site_id not in persistent_ids]
             logger.debug(f"下次{type_str}重试站点 {retry_sites}")
 
             # 存入历史
@@ -1940,7 +1951,8 @@ class AutoSignIn(_PluginBase):
                     api_result.message.replace("模拟登录失败", "签到失败", 1),
                     False, api_result.logged_in,
                 )
-        if not result.completed and api_result is None and (
+        # 解盾失败时站点 Cookie 仍有效，登录回退只会盖掉配置错误且修好后不自愈；带错误码的结果跳过回退。
+        if not result.completed and api_result is None and not result.code and (
                 not getattr(site_module, "signin_is_login", False)
                 or self._api_login_preferred(site_info, site_module, "login")):
             # 签到入口可能不存在或未包含用户导航，另行访问首页/登录接口确认保号访问。
