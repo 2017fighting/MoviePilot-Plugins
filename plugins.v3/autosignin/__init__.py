@@ -20,7 +20,7 @@ from app.sdk.plugin import _PluginBase
 from app.plugins.autosignin.notification import build_notification_content
 from app.plugins.autosignin.result import (SiteResult, TURNSTILE_UNSUPPORTED_CODE, detect_turnstile_shape,
                                           has_login_evidence, has_login_form, has_signin_evidence,
-                                          is_challenge_page, merge_failure_messages, solve_failure_is_transient)
+                                          is_challenge_page, merge_failure_messages, page_summary, solve_failure_is_transient)
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
@@ -42,7 +42,7 @@ class AutoSignIn(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "3.0.19"
+    plugin_version = "3.0.20"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -2052,7 +2052,9 @@ class AutoSignIn(_PluginBase):
                     return AutoSignIn.__turnstile_failure(site, "浏览器仿真不能代提交 Turnstile 签到")
                 # 签到表单内有 Turnstile（容器型或脚本显式渲染型）：按解盾身份重新探测、解 token、提交并回读确认。
                 return AutoSignIn.__turnstile_signin(site_info, checkin_url)
-            logger.info(f"{site} 登录成功，签到未确认")
+            # 已登录但页面没有当天完成文案：把页面结构特征写进日志，下次仍未确认时可对照站点当前形态排查。
+            final_url = None if render else getattr(res, "url", None)
+            logger.warning(f"{site} 登录成功，签到未确认 {page_summary(page_source, 200, final_url)}")
             return SiteResult(site, "登录成功，签到未确认", False, True)
         except Exception as e:
             logger.warn("%s 签到失败：%s" % (site, str(e)))
