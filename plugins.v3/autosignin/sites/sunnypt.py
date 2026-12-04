@@ -52,7 +52,10 @@ class SunnyPT(_ISiteSigninHandler):
         self._last_error = None
         cookie = str(site_info.get("cookie") or "").strip()
         if not cookie:
-            return False, "签到失败，未配置站点Cookie"
+            # 签到接口只认 Cookie 换来的会话令牌，宿主搜索 / 连测用的 API Key 对它无效（401000 用户未登录）。
+            has_apikey = bool(str(site_info.get("apikey") or "").strip())
+            return False, ("签到失败，未配置站点Cookie：Sunny 签到需要站点 Cookie 换取会话令牌，"
+                           "API Key 不能用于签到" if has_apikey else "签到失败，未配置站点Cookie，无法签到")
         domain = self._host(site_info.get("url")) or self.site_url
         session = self._get(f"https://{domain}{self._session_path}", site_info)
         token = self._access_token(session)

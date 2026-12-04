@@ -2,7 +2,7 @@
 
 import re
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from app.adapters.network.cloudflare import under_challenge
 from app.sdk.network import SiteUtils
@@ -437,6 +437,47 @@ def find_turnstile_form(source: str, page_url: Optional[str] = None) -> Optional
     detection = detect_turnstile_shape(source, page_url)
     return detection.form if detection else None
 
+
+# 站点自建的「滑动认证」门控：拖动滑块到底后脚本只是 GET 一个写死的 set_access_token 地址换 cookie，
+# 没有轨迹或图像校验；通过后重访签到页才是真正的 NexusPHP 签到页。
+_SLIDE_GATE_TITLE = re.compile(r"<title[^>]*>\s*滑动认证\s*</title>", re.IGNORECASE)
+_SLIDE_GATE_MARKER = 'id="dragContainer"'
+# 门控脚本地址：文件名带两段哈希，每次下发门控页都可能变化，必须从页面现取。
+_SLIDE_GATE_SCRIPT = re.compile(
+    r"<script[^>]+src=[\"'](?P<src>[^\"']*?/slide_check_[A-Za-z0-9+=_-]+\.js)(?:\?[^\"']*)?[\"']", re.IGNORECASE)
+# 脚本里写死的换 cookie 地址；cookie 名就是路径里 set_access_token- 之后的第一段。
+_SLIDE_GATE_TOKEN_URL = re.compile(
+    r"[\"'](?P<url>(?:https?://[^/\"']+)?/set_access_token-(?P<name>[A-Za-z0-9]+)-[A-Za-z0-9=_+/-]+)[\"']", re.IGNORECASE)
+
+
+def detect_slide_gate(source: str) -> Optional[str]:
+    """
+    识别站点自建的「滑动认证」门控页，返回门控脚本地址（相对或绝对）；不是门控页时返回 None。
+
+    只认标题、拖动容器与脚本地址三者同时出现的页面，避免把普通签到页误判成门控。
+    """
+    if not source or not _SLIDE_GATE_TITLE.search(source) or _SLIDE_GATE_MARKER not in source:
+        return None
+    script = _SLIDE_GATE_SCRIPT.search(source)
+    return script.group("src") if script else None
+
+
+def slide_gate_token_url(script_source: str, page_url: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """
+    从门控脚本里取出换 cookie 的地址与它将下发的 cookie 名。
+
+    :param script_source: 门控脚本正文
+    :param page_url: 门控页地址，脚本里是相对地址时据此补全
+    :return: (换 cookie 的绝对地址, cookie 名)；脚本形态变化取不到时均为 None
+    """
+    match = _SLIDE_GATE_TOKEN_URL.search(script_source or "")
+    if not match:
+        return None, None
+    token_url = match.group("url")
+    if page_url and not urlsplit(token_url).scheme:
+        token_url = urljoin(page_url, token_url)
+    return token_url, match.group("name")
+
 def solve_failure_is_transient(code: str) -> bool:
     """
     按解盾失败的结果码判定是否为瞬时类：瞬时类进重试，持久类不进。
@@ -498,6 +539,45 @@ def is_challenge_page(source: str) -> bool:
         return False
     title = re.sub(r"\s+", " ", " ".join(document.xpath("//title//text()"))).strip().lower()
     return bool(title) and any(hint in title for hint in CHALLENGE_TITLE_HINTS)
+
+
+def page_summary(source: str, status: int = None, url: str = None) -> str:
+    """
+    生成已登录但签到未确认时的页面摘要，供日志定位「站点到底返回了什么」。
+
+    只取页面结构特征（状态码、最终地址、标题、可见 h1/h2、签到入口、验证码图、表单、页面长度），
+    不写用户名、ID、魔力值等个人信息，也不写整页 HTML。
+
+    :param source: 签到页源码
+    :param status: 响应状态码；未提供时省略
+    :param url: 跟随重定向后的最终地址；未提供时省略
+    :return: 单行摘要，固定以「页面摘要」开头便于日志检索
+    """
+    parts = ["页面摘要"]
+    if status is not None:
+        parts.append(f"status={status}")
+    if url:
+        parts.append(f"url={url}")
+    source = source or ""
+    parts.append(f"len={len(source)}")
+    document = etree.HTML(source)
+    if document is None:
+        parts.append("html=unparsed")
+        return " ".join(parts)
+    title = re.sub(r"\s+", " ", " ".join(document.xpath("//title//text()"))).strip()
+    parts.append(f"title={title[:60] or '-'}")
+    headings = [re.sub(r"\s+", " ", "".join(node.itertext())).strip()[:40]
+                for node in document.xpath("//h1 | //h2")]
+    parts.append(f"headings={'|'.join(h for h in headings if h) or '-'}")
+    links = document.xpath("//a[contains(@href, 'attendance')]/@href")[:3]
+    parts.append(f"attendance_links={'|'.join(links) or '-'}")
+    parts.append(f"forms={len(document.xpath('//form'))}")
+    captcha_images = document.xpath("//img[contains(@src, 'image.php')]")
+    parts.append(f"captcha_img={len(captcha_images)}")
+    parts.append(f"cf_turnstile={'yes' if detect_turnstile_shape(source) else 'no'}")
+    parts.append(f"slide_gate={'yes' if detect_slide_gate(source) else 'no'}")
+    parts.append(f"login_ev={'yes' if has_login_evidence(source) else 'no'}")
+    return " ".join(parts)
 
 
 def has_login_form(source: str) -> bool:

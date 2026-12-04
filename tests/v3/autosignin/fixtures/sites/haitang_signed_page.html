@@ -1,0 +1,133 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<meta name="generator" content="NexusPHP" />
+<title>海棠PT :: 每日签到 - Powered by NexusPHP</title>
+<link rel="shortcut icon" href="favicon.ico" type="image/x-icon" />
+<link rel="search" type="application/opensearchdescription+xml" title="海棠PT Torrents" href="opensearch.php" />
+<link rel="stylesheet" href="styles/mediumfont.css?t=20261021d" type="text/css" />
+<link rel="stylesheet" href="styles/sprites.css?t=20261021d" type="text/css" />
+<link rel="stylesheet" href="pic/forum_pic/chs/forumsprites.css?t=20261021d" type="text/css" />
+<link rel="stylesheet" href="styles/BlueGene/theme.css?t=20261021d" type="text/css" />
+<link rel="stylesheet" href="styles/BlueGene/DomTT.css?t=20261021d" type="text/css" />
+<link rel="stylesheet" href="styles/curtain_imageresizer.css?t=20261021d" type="text/css" />
+<link rel="alternate" type="application/rss+xml" title="Latest Torrents" href="torrentrss.php" />
+<script type="text/javascript" src="jquerylib/jquery-1.8.0.min.js?t=20261021d"></script>
+<script type="text/javascript" src="jquerylib/babel-polyfill/7.2.5/polyfill.min.js?t=20261021d"></script>
+<script type="text/javascript" src="curtain_imageresizer.js?t=20261021d"></script>
+<script type="text/javascript" src="ajaxbasic.js?t=20261021d"></script>
+<script type="text/javascript" src="common.js?t=20261021d"></script>
+<script type="text/javascript" src="domLib.js?t=20261021d"></script>
+<script type="text/javascript" src="domTT.js?t=20261021d"></script>
+<script type="text/javascript" src="domTT_drag.js?t=20261021d"></script>
+<script type="text/javascript" src="fadomatic.js?t=20261021d"></script>
+</head>
+<body>
+<table class="head" cellspacing="0" cellpadding="0" align="center">
+	<tr>
+		<td class="clear">
+			<div class="logo_img"><img src="pic/logo.png" alt="海棠PT" title="海棠PT - 东、西、南、北、中，尽在笑谈中！" /></div>
+		</td>
+		<td class="clear nowrap" align="right" valign="middle">
+
+<!-- 右上角捐赠logo -->
+            <a href="donate.php"><img src="pic/forum_pic/chs/donate.gif" alt="Make a donation" style="margin-left: 5px; margin-top: 20px;" /></a>
+		</td>
+	</tr>
+</table>
+
+<table class="mainouter" width="982" cellspacing="0" cellpadding="5" align="center">
+	<tr><td id="nav_block" class="text" align="center">
+<table class="main" width="940" border="0" cellspacing="0" cellpadding="0"><tr><td class="embedded" ><style>
+#mainmenu li.dropdown { position: relative; }
+#mainmenu li.dropdown .submenu { display: none; position: absolute; top: calc(100% + 5px); left: 0; background: #e8f5e9; border: 1px solid #2d6a4f; min-width: 100%; width: max-content; z-index: 1000; list-style: none; margin: 0; padding: 0; }
+#mainmenu li.dropdown:hover .submenu { display: block; }
+#mainmenu li.dropdown .submenu li { display: block; float: none; margin: 0; padding: 0; border-bottom: 1px solid #2d6a4f; white-space: nowrap; }
+#mainmenu li.dropdown .submenu li:last-child { border-bottom: none; }
+#mainmenu li.dropdown .submenu li a { display: block; padding: 6px 14px; color: #000; font-size: 13px; text-decoration: none; }
+#mainmenu li.dropdown > a::after { content: '▼'; color: red; font-size: 8px; margin-left: 4px; }
+#mainmenu li.dropdown .submenu li a:hover { background: #a5d6a7; color: #000; }
+#mainmenu li.dropdown .submenu li a:hover { background: #a5d6a7; color: #000; }
+</style>
+<div id="nav"><ul id="mainmenu" class="menu"><li><a href="index.php">&nbsp;首&nbsp;&nbsp;页&nbsp;</a></li><li><a href="forums.php">&nbsp;论&nbsp;&nbsp;坛&nbsp;</a></li><li class="dropdown"><a href="torrents.php">曲苑杂坛</a><ul class="submenu"><li><a href="/torrents.php?incldead=&search=%E8%B6%8A%E5%89%A7">越剧</a></li><li><a href="/torrents.php?incldead=&search=%E7%B2%A4%E5%89%A7">粤剧</a></li><li><a href="/torrents.php?incldead=&search=%E8%B1%AB%E5%89%A7">豫剧</a></li><li><a href="/torrents.php?incldead=&search=%E4%BA%AC%E5%89%A7">京剧</a></li><li><a href="/torrents.php?incldead=&search=%E7%9B%B8%E5%A3%B0">相声</a></li><li><a href="/torrents.php?incldead=&search=%E8%AF%84%E4%B9%A6">评书</a></li></ul></li><li class="dropdown"><a href="live.php">有声读物</a><ul class="submenu"><li><a href="/live.php?incldead=&cat=4103">有声书</a></li><li><a href="/live.php?incldead=&cat=4108">电子书</a></li></ul></li><li><a href="/torrents.php?sort=7&type=asc">&nbsp;保&nbsp;&nbsp;种&nbsp;</a></li><li><a href="upload.php">&nbsp;发&nbsp;&nbsp;布&nbsp;</a></li><li><a href="gamehall.php">&nbsp;游&nbsp;戏&nbsp;厅&nbsp;</a></li><li><a href="rules.php">&nbsp;规&nbsp;&nbsp;则&nbsp;</a></li><li><a href="faq.php">常见问题</a></li><li><a href="usercp.php">控制面板</a></li><li><a href="/forums.php?action=viewtopic&forumid=13&topicid=136">&nbsp;ＰＭ管理&nbsp;</a></li></ul></div></td></tr></table>
+
+<table id="info_block" cellpadding="4" cellspacing="0" border="0" width="100%"><tr>
+	<td><table width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
+                <td class="bottom" align="left"><span class="medium">欢迎回来, <span class="nowrap"><a  href="userdetails.php?id=100000" class='ExtremeUser_Name'><b>user</b></a></span><span class="medalcontainer">
+                        <a href="javascript:;" class="medalimg" data-original="img/medal/200px/szn_400px.png">
+                            <img src="pic/trans.gif" class="szn" title="《海棠PT》四周年纪念徽" style="width: 16px; height: 16px; margin-left: 2pt; background-size: contain; background-repeat: no-repeat; margin-bottom: -2px; background-image: url('img/medal/120px/szn_200px.png');">
+                        </a>
+                    </span>  [<a href="logout.php">退出</a>]  [<a href="torrents.php?inclbookmarked=1&amp;allsec=1&amp;incldead=0">收藏</a>] [<a href="myrss.php">RSS 下载筐</a>] <font class="color_bonus">魔力值 </font>[<a href="buycenter.php">徽章</a>]&nbsp;[<a href="mybonus.php">使用</a>]: 1,060,129.7 <a href="attendance.php" class="faqlink">签到已得10</a> <font class="color_invite">邀请 </font>[<a href="invite.php?id=100000">发送</a>]: 0/0<br/>
+
+
+	<font class="color_ratio">分享率：</font> 1.000  <font class='color_uploaded'>上传量：</font> 1.000 TB<font class='color_downloaded'> 下载量：</font> 1.000 TB  <font class='color_active'>当前活动：</font> <img class="arrowup" alt="Torrents seeding" title="当前做种" src="pic/trans.gif" />106  <img class="arrowdown" alt="Torrents leeching" title="当前下载" src="pic/trans.gif" />0&nbsp;&nbsp;<a href="myhr.php"><font class='color_active'>H&amp;R</font></a> <span title="考察中 0 条／已违规 0 条。下载完成后需保种 240 小时，否则计一次违规；累计 10 条自动封号">考察 0 违规 0/10</span>&nbsp;&nbsp;<font class='color_connectable'>可连接：</font><b><font color="green">是</font></b> <font class='color_slots'>连接数：</font>无限制</span></td>
+
+	<td class="bottom" align="right"><span class="medium">当前时间：23:31<br />
+
+<a href="messages.php"><img class="inbox" src="pic/trans.gif" alt="inbox" title="收件箱&nbsp;(无新短讯)" /></a> 9 (0 新)  <a href="messages.php?action=viewmailbox&amp;box=-1"><img class="sentbox" alt="sentbox" title="发件箱" src="pic/trans.gif" /></a> 0 <a href="friends.php"><img class="buddylist" alt="Buddylist" title="社交名单" src="pic/trans.gif" /></a> <a href="getrss.php"><img class="rss" alt="RSS" title="获取RSS" src="pic/trans.gif" /></a>
+	</span></td>
+	</tr></table></td>
+</tr></table>
+
+</td></tr>
+
+<tr><td id="outer" align="center" class="outer" style="padding-top: 20px; padding-bottom: 20px">
+<div align="center" style="margin-bottom: 10px" id="ad_belownav"><!-- PT站轮播 - 728x90比例，左右箭头，新窗口打开，去广告特征 -->
+<div style="width:100%;max-width:728px;margin:0 auto;position:relative;">
+  <div style="position:relative;width:100%;padding-top:12.36%;overflow:hidden;background:#f5f5f5;">
+    <div id="ht-wrap" style="position:absolute;top:0;left:0;width:100%;height:100%;display:flex;transition:transform 0.4s ease;">
+
+      <a href="/torrents.php?sort=7&type=asc" target="_blank" rel="noopener" style="flex-shrink:0;width:100%;height:100%;display:block;">
+        <img src="https://www.htpt.cc/pic/huandengpian/baozhong.png" style="width:100%;height:100%;object-fit:cover;display:block;" alt="保种" />
+      </a>
+      <a href="/gamehall.php" target="_blank" rel="noopener" style="flex-shrink:0;width:100%;height:100%;display:block;">
+        <img src="https://img.htpt.cc/img/img/game.jpg" style="width:100%;height:100%;object-fit:cover;display:block;" alt="游戏厅" />
+      </a>
+    </div>
+
+    <!-- 左箭头 -->
+    <div onclick="ht_go(-1)" style="position:absolute;top:50%;left:8px;transform:translateY(-50%);width:32px;height:32px;background:rgba(0,0,0,0.35);border-radius:50%;cursor:pointer;z-index:10;display:flex;align-items:center;justify-content:center;">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+    </div>
+
+    <!-- 右箭头 -->
+    <div onclick="ht_go(1)" style="position:absolute;top:50%;right:8px;transform:translateY(-50%);width:32px;height:32px;background:rgba(0,0,0,0.35);border-radius:50%;cursor:pointer;z-index:10;display:flex;align-items:center;justify-content:center;">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+    </div>
+
+    <!-- 底部指示点 -->
+    <div id="ht-dots" style="position:absolute;bottom:6px;left:50%;transform:translateX(-50%);display:flex;gap:6px;z-index:10;">
+      <span onclick="ht_to(0)" style="width:8px;height:8px;border-radius:50%;background:rgba(255,255,255,0.9);cursor:pointer;display:inline-block;"></span>
+      <span onclick="ht_to(1)" style="width:8px;height:8px;border-radius:50%;background:rgba(255,255,255,0.4);cursor:pointer;display:inline-block;"></span>
+      <span onclick="ht_to(2)" style="width:8px;height:8px;border-radius:50%;background:rgba(255,255,255,0.4);cursor:pointer;display:inline-block;"></span>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  var w=document.getElementById('ht-wrap'),
+      ds=document.getElementById('ht-dots').getElementsByTagName('span'),
+      i=0,c=w.children.length,t;
+  function up(){
+    w.style.transform='translateX(-'+i*100+'%)';
+    for(var k=0;k<ds.length;k++){ds[k].style.background=(k===i)?'rgba(255,255,255,0.9)':'rgba(255,255,255,0.4)';}
+  }
+  function auto(){clearInterval(t);t=setInterval(function(){i=(i+1)%c;up();},4000);}
+  window.ht_go=function(dir){i=(i+dir+c)%c;up();auto();};
+  window.ht_to=function(n){i=n;up();auto();};
+  auto();
+})();
+</script></div><table class="main" width="940" border="0" cellspacing="0" cellpadding="0"><tr><td class="embedded" ><h1 align='center'>每日签到</h1><p align='center'>2026年12月2日 星期三</p><table width='80%' border='0' cellspacing='0' cellpadding='5' align='center'><tr><td align='center' style='background:#dff0d8;color:#1e7e34;border:1px solid #c8e6c9;'><b>签到成功！连续签到 1 天，获得魔力值 10。断签后已从第 1 天重新计算</b></td></tr></table><br /><table width='100%' border='1' cellspacing='0' cellpadding='5' align='center'><tr><td class='colhead' align='center' width='20%'>连续签到</td><td class='colhead' align='center' width='20%'>累计签到</td><td class='colhead' align='center' width='20%'>本月签到</td><td class='colhead' align='center' width='20%'>补签卡余额</td><td class='colhead' align='center' width='20%'>累计获得魔力值</td></tr><tr><td align='center'><b style='color:#1e7e34;font-size:18px;'>1</b> 天</td><td align='center'><b style='font-size:18px;'>314</b> 次</td><td align='center'><b style='font-size:18px;'>1</b> 天</td><td align='center'><b style='color:#8a6d3b;font-size:18px;'>3</b> 张</td><td align='center'><b style='color:#2a5db0;font-size:18px;'>86520</b> 点</td></tr></table><br /><table width='100%' border='0' cellspacing='0' cellpadding='0' align='center'><tr><td align='center'><span style='font-size:16px;color:#1e7e34;'><b>今日已签到 &#10003;</b>（连续 1 天，今日获得 10 魔力值）</span></td></tr></table><br /><table width='100%' border='0' cellspacing='0' cellpadding='2' align='center'><tr><td align='left'></td><td align='center'><b>2026 年 12 月</b></td><td align='right'><span style='color:#000000;'>下月 &#9654;</span></td></tr></table><style type='text/css'>.att-cal{border-collapse:collapse;width:100%;}.att-cell{height:56px;vertical-align:top;font-weight:bold;border:1px solid #dcdcdc;padding:3px;}.att-cell .att-sub{font-weight:normal;font-size:11px;color:#555;margin-top:2px;}.att-signed{background:#dff0d8;color:#1e7e34;}.att-card2{background:#fcf8e3;color:#8a6d3b;}.att-missed{background:#f2dede;color:#a94442;}.att-nostat{background:#f7f7f7;color:#bbb;}.att-future{background:#fbfbfb;color:#ccc;}.att-today{background:#e8f0fe;color:#2a5db0;border:2px solid #4a90d9 !important;}.att-blank{background:#fff;}.att-link{background:none;border:none;color:#a94442;cursor:pointer;text-decoration:underline;padding:0;font-size:11px;}.att-cardlink{color:#8a6d3b;}</style><table class='att-cal' border='0' cellspacing='0' cellpadding='4' align='center'><tr><td class='colhead' align='center' width='14.28%'>周一</td><td class='colhead' align='center' width='14.28%'>周二</td><td class='colhead' align='center' width='14.28%'>周三</td><td class='colhead' align='center' width='14.28%'>周四</td><td class='colhead' align='center' width='14.28%'>周五</td><td class='colhead' align='center' width='14.28%'>周六</td><td class='colhead' align='center' width='14.28%'>周日</td></tr><tr><td class='att-cell att-blank'>&nbsp;</td><td class='att-cell att-missed' align='center'>1<div class='att-sub'><form method='post' action='attendance.php'><input type='hidden' name='action' value='card' /><input type='hidden' name='day' value='2026-12-01' /><button type='submit' class='att-link att-cardlink'>补签</button></form></div></td><td class='att-cell att-signed' align='center'>2<div class='att-sub'>&#10003; +10点</div></td><td class='att-cell att-future' align='center'>3</td><td class='att-cell att-future' align='center'>4</td><td class='att-cell att-future' align='center'>5</td><td class='att-cell att-future' align='center'>6</td></tr><tr><td class='att-cell att-future' align='center'>7</td><td class='att-cell att-future' align='center'>8</td><td class='att-cell att-future' align='center'>9</td><td class='att-cell att-future' align='center'>10</td><td class='att-cell att-future' align='center'>11</td><td class='att-cell att-future' align='center'>12</td><td class='att-cell att-future' align='center'>13</td></tr><tr><td class='att-cell att-future' align='center'>14</td><td class='att-cell att-future' align='center'>15</td><td class='att-cell att-future' align='center'>16</td><td class='att-cell att-future' align='center'>17</td><td class='att-cell att-future' align='center'>18</td><td class='att-cell att-future' align='center'>19</td><td class='att-cell att-future' align='center'>20</td></tr><tr><td class='att-cell att-future' align='center'>21</td><td class='att-cell att-future' align='center'>22</td><td class='att-cell att-future' align='center'>23</td><td class='att-cell att-future' align='center'>24</td><td class='att-cell att-future' align='center'>25</td><td class='att-cell att-future' align='center'>26</td><td class='att-cell att-future' align='center'>27</td></tr><tr><td class='att-cell att-future' align='center'>28</td><td class='att-cell att-future' align='center'>29</td><td class='att-cell att-future' align='center'>30</td><td class='att-cell att-future' align='center'>31</td><td class='att-cell att-blank'>&nbsp;</td><td class='att-cell att-blank'>&nbsp;</td><td class='att-cell att-blank'>&nbsp;</td></tr></table><table width='100%' border='0' cellspacing='4' cellpadding='2' align='center'><tr><td align='center' style='background:#dff0d8;color:#1e7e34;' width='12%'>已签到</td><td align='center' style='background:#fcf8e3;color:#8a6d3b;' width='12%'>补签</td><td align='center' style='background:#f2dede;color:#a94442;' width='12%'>漏签</td><td align='center' style='background:#e8f0fe;color:#2a5db0;border:2px solid #4a90d9;' width='12%'>今天</td><td align='center' style='background:#f7f7f7;color:#000000;' width='12%'>未统计</td><td align='center' style='background:#fbfbfb;color:#000000;' width='12%'>未来</td><td align='left' width='28%'><font color='#000000' size='2'>红色漏签日期可直接点击「补签」使用补签卡（仅限本月至上月）。</font></td></tr></table><br /><table width='100%' border='1' cellspacing='0' cellpadding='5' align='center'><tr><td class='colhead' align='left'>签到规则</td></tr><tr><td class='rowfollow' align='left'><li>每天可签到一次，获得魔力值。奖励随<b>连续签到天数</b>递增：首日 10 点，此后每连续一天 +5 点，基础值最高 50 点。</li><li><b>连续签到里程碑</b>（按当前所处最高档计算，不累加）：满 <b>10</b> 天起每日 <b>150</b> 点（基础 50 + 里程碑 100）；满 <b>20</b> 天起每日 <b>250</b> 点（基础 50 + 里程碑 200）；满 <b>30</b> 天起每日 <b>350</b> 点（基础 50 + 里程碑 300）。达到某档后每天固定发放该数额，直至连续中断或进入下一档。</li><li>连续签到中断一天，连续天数归零，次日签到重新从首日计算。</li><li><b>补签</b>：漏签可用补签卡补回。补签当日<b>不发放魔力值</b>，但补签日会与前后已签日期合并为一段连续记录，之后的签到按合并后的连续天数计发。补签范围为本月及上月内漏签日期，超出范围不可补。</li><li><b>补签卡获取</b>：管理员节假日或网站维护后发放，矿场游戏挖矿时有几率获得；也可在矿场游戏的交易行购买。</li><li>灰色「未统计」表示首次签到记录之前的日期，不计入漏签。</li></td></tr></table><br /></td></tr></table>
+</td></tr></table><div id="footer"><div style="margin-top: 10px; margin-bottom: 30px;" align="center"> (c)  <a href="https://www.htpt.cc" target="_self">海棠PT</a> 2020-2026 Powered by <a href="aboutnexus.php">NexusPHP</a><br /><br />[page created in <b> 0.005867 </b> sec with <b>20</b> db queries, <b>16</b> reads and <b>4</b> writes of Redis and <b>581.91 KB</b> RAM / Running PHP v8.2.35]</div>
+<div style="display: none;" id="lightbox" class="lightbox"></div><div style="display: none;" id="curtain" class="curtain"></div></div>
+<!-- Google tag (gtag.js) -->
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-QXTP2VZSTN"></script>
+<script>
+  window.dataLayer = window.dataLayer || [];
+  function gtag(){dataLayer.push(arguments);}
+  gtag('js', new Date());
+
+  gtag('config', 'G-QXTP2VZSTN');
+</script>
+</body></html>
