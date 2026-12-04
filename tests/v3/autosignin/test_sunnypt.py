@@ -107,7 +107,18 @@ def test_business_error_keeps_site_message(api):
 
 def test_missing_cookie_returns_early(api):
     """未配置 Cookie 时不发起任何请求。"""
-    assert SunnyPT().signin(_site(cookie="")) == (False, "签到失败，未配置站点Cookie")
+    assert SunnyPT().signin(_site(cookie="")) == (False, "签到失败，未配置站点Cookie，无法签到")
+    api.factory.assert_not_called()
+
+
+def test_missing_cookie_with_apikey_explains_cookie_is_required(api):
+    """只配了 API Key：签到接口不认 API Key（401000），文案明确要 Cookie 且仍归「站点配置缺失」。"""
+    from app.plugins.autosignin.notification import _failure_reason
+    from app.plugins.autosignin.result import SiteResult
+
+    message = SunnyPT().signin(_site(cookie="", apikey="lab-token"))[1]
+    assert message == ("签到失败，未配置站点Cookie：Sunny 签到需要站点 Cookie 换取会话令牌，API Key 不能用于签到")
+    assert _failure_reason(SiteResult("Sunny", message, False)) == "站点配置缺失"
     api.factory.assert_not_called()
 
 
