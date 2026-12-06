@@ -19,6 +19,8 @@ _SESSION = "https://sunnypt.top/api/auth/session"
 _STATUS = "https://api.sunnypt.top/api/v1/attendance/status"
 _CHECK_IN = "https://api.sunnypt.top/api/v1/attendance/check-in"
 _SESSION_HEADERS = {"Accept": "application/json", "User-Agent": "Sunny-Test"}
+_STATUS_HEADERS = {"Accept": "application/json", "User-Agent": "Sunny-Test",
+                   "Authorization": "Bearer header.payload.signature"}
 
 
 def _site(**changes) -> CommentedMap:
@@ -58,8 +60,43 @@ def api(monkeypatch):
     return SimpleNamespace(responses=responses, client=client, factory=factory, sleep=sleep)
 
 
+def test_signin_with_token_skips_cookie_exchange(api):
+    """配置站点 Token 时直接以 Bearer 调签到接口，不访问会话接口、不带 Cookie。"""
+    assert SunnyPT().signin(_site(token="header.payload.signature")) == (True, "签到成功，获得 45 魔力，连续 18 天")
+    assert [call.kwargs["url"] for call in api.client.get_res.call_args_list] == [_STATUS]
+    assert api.client.post_res.call_args.kwargs == {"url": _CHECK_IN, "json": {}, "raise_exception": True}
+    headers = [call.kwargs["headers"] for call in api.factory.call_args_list]
+    assert headers == [_STATUS_HEADERS, _STATUS_HEADERS]
+    # 换会话与签到共用同一登录态，失败后不再重复调用做登录回退；仅 API Key 时交由宿主确认登录。
+    assert SunnyPT.signin_is_login is True and SunnyPT.signin_session_field == "token"
+    options = api.factory.call_args.kwargs
+    assert options == {"cookies": "", "headers": headers[1], "timeout": 90, "proxies": {"https": "proxy"}}
+    api.sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("token, expected", [
+    ("raw-token", "Bearer raw-token"),
+    ("  raw-token  ", "Bearer raw-token"),
+    ("Bearer raw-token", "Bearer raw-token"),
+    ("bearer raw-token", "Bearer raw-token"),
+    ("Bearer   raw-token", "Bearer raw-token"),
+])
+def test_bearer_prefix_is_added_once(api, token, expected):
+    """Token 字段填裸令牌或已带 Bearer 前缀都只拼一次。"""
+    assert SunnyPT()._bearer(token) == expected
+    SunnyPT().signin(_site(token=token))
+    assert api.factory.call_args_list[0].kwargs["headers"]["Authorization"] == expected
+
+
+def test_empty_token_falls_back_to_cookie(api):
+    """Token 为空或只有前缀时按未配置处理，退回 Cookie 换会话。"""
+    assert SunnyPT()._bearer("") == "" and SunnyPT()._bearer("Bearer ") == ""
+    assert SunnyPT().signin(_site(token="Bearer ")) == (True, "签到成功，获得 45 魔力，连续 18 天")
+    assert [call.kwargs["url"] for call in api.client.get_res.call_args_list] == [_SESSION, _STATUS]
+
+
 def test_signin_exchanges_cookie_and_reports_points(api):
-    """Cookie 先换令牌，签到成功后回读接口返回的魔力与连续天数。"""
+    """未配置 Token 时 Cookie 先换令牌，签到成功后回读接口返回的魔力与连续天数。"""
     assert SunnyPT().signin(_site()) == (True, "签到成功，获得 45 魔力，连续 18 天")
     assert [call.kwargs["url"] for call in api.client.get_res.call_args_list] == [_SESSION, _STATUS]
     assert api.client.get_res.call_args_list[0].kwargs == {"url": _SESSION, "raise_exception": True}
@@ -68,7 +105,10 @@ def test_signin_exchanges_cookie_and_reports_points(api):
     assert headers[0] == _SESSION_HEADERS
     assert headers[1]["Authorization"] == "Bearer header.payload.signature"
     assert headers[2]["Authorization"] == "Bearer header.payload.signature"
-    assert api.factory.call_args.kwargs == {"cookies": "AuthSession=test", "headers": headers[2],
+    # 只有换会话的请求带 Cookie，签到接口不带。
+    cookies = [call.kwargs["cookies"] for call in api.factory.call_args_list]
+    assert cookies == ["AuthSession=test", "", ""]
+    assert api.factory.call_args.kwargs == {"cookies": "", "headers": headers[2],
                                             "timeout": 90, "proxies": {"https": "proxy"}}
     api.sleep.assert_not_called()
 
@@ -96,7 +136,7 @@ def test_expired_session_token_fails(api):
     """提交阶段令牌失效时提示重新登录，不掩盖为签到成功。"""
     api.responses[_CHECK_IN] = _response({"code": 401000, "data": None, "msg": "用户未登录"})
     state, message = SunnyPT().signin(_site())
-    assert state is False and "会话令牌已失效" in message
+    assert state is False and "令牌已失效" in message
 
 
 def test_business_error_keeps_site_message(api):
@@ -105,21 +145,29 @@ def test_business_error_keeps_site_message(api):
     assert SunnyPT().signin(_site()) == (False, "签到失败，签到服务维护中")
 
 
-def test_missing_cookie_returns_early(api):
-    """未配置 Cookie 时不发起任何请求。"""
-    assert SunnyPT().signin(_site(cookie="")) == (False, "签到失败，未配置站点Cookie，无法签到")
+def test_missing_credentials_returns_early(api):
+    """Token 与 Cookie 都未配置时不发起任何请求。"""
+    assert SunnyPT().signin(_site(cookie="", token="")) == (False, "签到失败，未配置站点Token或Cookie，无法签到")
     api.factory.assert_not_called()
 
 
-def test_missing_cookie_with_apikey_explains_cookie_is_required(api):
-    """只配了 API Key：签到接口不认 API Key（401000），文案明确要 Cookie 且仍归「站点配置缺失」。"""
+def test_missing_credentials_with_apikey_explains_token_or_cookie_is_required(api):
+    """只配了 API Key：签到接口不认 API Key（401000），文案明确要 Token 或 Cookie 且仍归「站点配置缺失」。"""
     from app.plugins.autosignin.notification import _failure_reason
     from app.plugins.autosignin.result import SiteResult
 
-    message = SunnyPT().signin(_site(cookie="", apikey="lab-token"))[1]
-    assert message == ("签到失败，未配置站点Cookie：Sunny 签到需要站点 Cookie 换取会话令牌，API Key 不能用于签到")
+    message = SunnyPT().signin(_site(cookie="", token="", apikey="lab-token"))[1]
+    assert message == ("签到失败，未配置站点Token或Cookie：Sunny 签到需要站点 Token（Bearer）"
+                       "或站点 Cookie 换取会话令牌，API Key 不能用于签到")
     assert _failure_reason(SiteResult("Sunny", message, False)) == "站点配置缺失"
     api.factory.assert_not_called()
+
+
+def test_expired_token_fails_without_cookie_fallback(api):
+    """Token 失效时直接提示更新 Token，不再退回 Cookie 换会话重试。"""
+    api.responses[_STATUS] = _response({"code": 401000, "data": None, "msg": "用户未登录"})
+    assert SunnyPT().signin(_site(token="stale")) == (False, "签到失败，用户未登录")
+    assert [call.kwargs["url"] for call in api.client.get_res.call_args_list] == [_STATUS]
 
 
 @pytest.mark.parametrize("payload", [{"data": None}, {"data": {}}, {"data": {"accessToken": "opaque"}}])

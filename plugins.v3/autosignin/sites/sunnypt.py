@@ -13,16 +13,19 @@ from app.sdk.network import RequestUtils
 
 class SunnyPT(_ISiteSigninHandler):
     """
-    Sunny 新版前端把签到交给独立 API，站点 Cookie 只能换取会话 accessToken，
-    签到请求必须携带该 Token，因此先兑换再调用。
+    Sunny 签到接口只认 Bearer 令牌：优先使用站点配置的 Token（浏览器登录态 JWT），
+    未配置 Token 时退回用站点 Cookie 换取会话 accessToken，再提交签到。
     """
 
     site_url = "sunnypt.top"
-    # 兑换会话与签到共用同一登录态，失败后不再重复调用做登录回退。
+    # 签到接口本身完成登录保号，失败后不再重复调用做登录回退。
     signin_is_login = True
+    # 仅配置 API Key（宿主搜索 / 连测用的长期令牌）时交由宿主资料接口确认登录，签到接口不认它。
+    signin_session_field = "token"
 
     _session_path = "/api/auth/session"
     _api_template = "https://api.{domain}/api/v1/attendance"
+    _bearer_prefix = "Bearer "
 
     # 业务码：0 成功，400001 今日已签到，401000 会话失效。
     _code_duplicate = 400001
@@ -48,29 +51,22 @@ class SunnyPT(_ISiteSigninHandler):
         return (urlparse(raw if "//" in raw else f"//{raw}").hostname or "").lower()
 
     def signin(self, site_info: CommentedMap) -> Tuple[bool, str]:
-        """用站点 Cookie 换取 accessToken 后提交签到。"""
+        """优先以站点 Token 直接签到；未配置 Token 时用 Cookie 换取 accessToken 后提交签到。"""
         self._last_error = None
-        cookie = str(site_info.get("cookie") or "").strip()
-        if not cookie:
-            # 签到接口只认 Cookie 换来的会话令牌，宿主搜索 / 连测用的 API Key 对它无效（401000 用户未登录）。
-            has_apikey = bool(str(site_info.get("apikey") or "").strip())
-            return False, ("签到失败，未配置站点Cookie：Sunny 签到需要站点 Cookie 换取会话令牌，"
-                           "API Key 不能用于签到" if has_apikey else "签到失败，未配置站点Cookie，无法签到")
-        domain = self._host(site_info.get("url")) or self.site_url
-        session = self._get(f"https://{domain}{self._session_path}", site_info)
-        token = self._access_token(session)
+        token = self._bearer(str(site_info.get("token") or ""))
         if not token:
-            if session is None:
-                # 请求超时或连接失败时没有响应，不能当作 Cookie 失效。
-                return False, f"签到失败，无法访问站点会话接口，{self._reason('请求失败')}"
-            if session.status_code == 401:
-                return False, "签到失败，Cookie 已失效，请重新登录站点更新Cookie"
-            if session.status_code == 403:
-                return False, "签到失败，站点访问被拒绝（HTTP 403）"
-            if session.status_code != 200:
-                return False, f"签到失败，站点会话接口状态码：{session.status_code}！"
-            return False, "签到失败，无法用Cookie获取会话令牌，请重新登录站点更新Cookie"
+            cookie = str(site_info.get("cookie") or "").strip()
+            if not cookie:
+                # 签到接口只认 Token 或 Cookie 换来的会话令牌，宿主搜索 / 连测用的 API Key 对它无效（401000 用户未登录）。
+                has_apikey = bool(str(site_info.get("apikey") or "").strip())
+                return False, ("签到失败，未配置站点Token或Cookie：Sunny 签到需要站点 Token（Bearer）"
+                               "或站点 Cookie 换取会话令牌，API Key 不能用于签到" if has_apikey
+                               else "签到失败，未配置站点Token或Cookie，无法签到")
+            token, failure = self._session_token(site_info, cookie)
+            if failure:
+                return False, failure
 
+        domain = self._host(site_info.get("url")) or self.site_url
         api = self._api_template.format(domain=domain)
         status = self._json(self._get(f"{api}/status", site_info, token=token))
         if not isinstance(status, dict):
@@ -98,12 +94,41 @@ class SunnyPT(_ISiteSigninHandler):
         if code == self._code_duplicate:
             return True, "签到成功，今日已签到"
         if code == self._code_unauthorized:
-            return False, "签到失败，会话令牌已失效，请重新登录站点更新Cookie"
+            return False, "签到失败，令牌已失效，请重新登录站点更新Token或Cookie"
         return False, self._failure(payload, "签到失败，签到接口未确认签到结果")
 
     def login(self, site_info: CommentedMap) -> Tuple[bool, str]:
         """签到同时验证会话，登录保号复用同一入口。"""
         return self.signin(site_info)
+
+    @classmethod
+    def _bearer(cls, token: str) -> str:
+        """站点 Token 填裸令牌即可；已带 Bearer 前缀（忽略大小写）时去重，不重复拼接。"""
+        token = str(token or "").strip()
+        if not token:
+            return ""
+        prefix = cls._bearer_prefix.strip()
+        if token.lower().startswith(prefix.lower()):
+            token = token[len(prefix):].strip()
+        return f"{cls._bearer_prefix}{token}" if token else ""
+
+    def _session_token(self, site_info: CommentedMap, cookie: str) -> Tuple[str, Optional[str]]:
+        """用站点 Cookie 换取会话 accessToken；失败时返回 ("", 失败文案)。"""
+        domain = self._host(site_info.get("url")) or self.site_url
+        session = self._get(f"https://{domain}{self._session_path}", site_info)
+        token = self._access_token(session)
+        if token:
+            return self._bearer(token), None
+        if session is None:
+            # 请求超时或连接失败时没有响应，不能当作 Cookie 失效。
+            return "", f"签到失败，无法访问站点会话接口，{self._reason('请求失败')}"
+        if session.status_code == 401:
+            return "", "签到失败，Cookie 已失效，请重新登录站点更新Cookie"
+        if session.status_code == 403:
+            return "", "签到失败，站点访问被拒绝（HTTP 403）"
+        if session.status_code != 200:
+            return "", f"签到失败，站点会话接口状态码：{session.status_code}！"
+        return "", "签到失败，无法用Cookie获取会话令牌，请重新登录站点更新Cookie"
 
     def _get(self, url: str, site_info: CommentedMap, token: str = None):
         """读取接口，带 Cookie 时用于兑换会话，带 Token 时用于签到接口。"""
@@ -125,13 +150,15 @@ class SunnyPT(_ISiteSigninHandler):
         if ua:
             # 显式传入 headers 时 RequestUtils 不再补 UA，需要自行带上站点 UA。
             headers["User-Agent"] = ua
+        # 配置了 Token 时签到接口不再需要 Cookie；仅 Cookie 换会话时带上 Cookie。
         if token:
-            headers["Authorization"] = f"Bearer {token}"
+            headers["Authorization"] = token
+        cookie = "" if token else site_info.get("cookie")
         attempts = 1 if method == "post" else self._read_attempts
         timeout = self._timeout(site_info)
         for attempt in range(1, attempts + 1):
             try:
-                client = RequestUtils(cookies=site_info.get("cookie"),
+                client = RequestUtils(cookies=cookie,
                                       headers=headers,
                                       timeout=timeout,
                                       proxies=settings.PROXY if site_info.get("proxy") else None)
@@ -202,9 +229,10 @@ class SunnyPT(_ISiteSigninHandler):
     def _message(payload: dict) -> str:
         return str(payload.get("msg") or "").strip()
 
-    def _failure(self, payload: dict, fallback: str) -> str:
-        message = self._message(payload)
-        return f"签到失败，{message}" if message else fallback
+    def _failure(self, payload: dict, message: str) -> str:
+        """站点返回业务错误时优先带出站点文案。"""
+        text = self._message(payload)
+        return f"签到失败，{text}" if text else message
 
     @staticmethod
     def _days(data: dict) -> int:
