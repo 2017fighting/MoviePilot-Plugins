@@ -3,7 +3,7 @@
 import re
 from typing import List
 
-from app.plugins.autosignin.result import SiteResult, merge_failure_messages
+from app.plugins.autosignin.result import SITE_FAILURE_CODES, SiteResult, merge_failure_messages
 from app.schemas.message import NotificationBlock, NotificationContent
 
 _DETAIL_LIMIT = 160
@@ -20,10 +20,12 @@ _UNCONFIRMED_RESULT = (r"未确认(?:到)?签到(?:结果|成功状态)|接口�
 
 # 明确原因优先于泛化的登录证据缺失；404 可能只是签到入口不存在，不能拆散同类登录失败。
 # 「解盾服务异常」必须在首位：登录失效规则会抢先匹配 unauthorized 与 token 字样，防护规则会抢先匹配 Cloudflare 字样；
-# 带错误码的结果在 _failure_reason 里直接归入，不依赖文案。
+# 带解盾错误码的结果在 _failure_reason 里直接归入，不依赖文案。
 _FAILURE_RULES = (
-    # 仅兜底旧历史文案：带错误码的结果在 _failure_reason 里已先按 code 直接归「解盾服务异常」，不再走到这条规则。
+    # 仅兜底旧历史文案：带解盾错误码的结果在 _failure_reason 里已先按 code 直接归「解盾服务异常」，不再走到这条规则。
     (SOLVE_SERVICE_FAILURE, r"解盾服务"),
+    # 站点自身的门控：不是解盾服务的错，也不属于登录失效，单独归一类才能看出要人工解锁。
+    ("站点闲置锁定，需手动解锁", r"闲置锁定|空闲锁定|空闲超时锁定"),
     ("站点配置缺失", rf"(?:未配置|未填写|未设置|未提供|缺少)[^；;]*(?:站点(?:地址|信息)|{_CREDENTIAL})|"
                  rf"(?:站点(?:地址|信息)|{_CREDENTIAL})(?:为空|未配置|缺失|未填写)"),
     (_LOGIN_FAILURE, rf"{_CREDENTIAL}(?:登录(?:态|状态|信息)|格式)?(?:已|已经)?"
@@ -56,14 +58,17 @@ def _failure_reason(message) -> str:
     """
     为通知摘要选择稳定的失败类别，不改写历史中的真实错误和重试依据。
 
-    带 Turnstile 错误码的结果直接归「解盾服务异常」，不按文案归类；其余仍按文案匹配。
+    带解盾错误码的结果直接归「解盾服务异常」，不按文案归类；站点自带失败码（如闲置锁定）仍按文案归类。
+    其余仍按文案匹配。
     登录证据缺失不等于 Cookie 已失效，因此共用中性标题；明确防护、网络和页面错误仍独立分类。
     未知业务错误保留完整原因作分组键，不能因为展示截断或包含 Cookie 字样而误合并。
 
     :param message: 站点执行结果中的原始失败文案，或带错误码的站点结果
     :return: 通知展示类别，无法识别时返回去重后的原始原因
     """
-    if getattr(message, "code", ""):
+    code = str(getattr(message, "code", "") or "")
+    # 站点自带码只用于跳过登录回退与重试，归类仍交给下面的文案规则。
+    if code and code not in SITE_FAILURE_CODES:
         return SOLVE_SERVICE_FAILURE
     reason = re.sub(r"\s+", " ", merge_failure_messages(getattr(message, "message", message))).strip()
     key = re.sub(r"\s+", "", reason)

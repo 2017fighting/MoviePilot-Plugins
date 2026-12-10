@@ -35,6 +35,13 @@ TRANSIENT_CODES = frozenset({
     "service_unreachable", "invalid_response",
 })
 
+# 站点处理器自带的失败码（不是解盾服务码）：同样只用于跳过登录回退与重试，
+# 但不参与「解盾服务异常」归类，通知里仍按文案细分。
+SITE_FAILURE_CODES = frozenset({
+    # 猪猪页面闲置锁定（HTTP 423）：要用户手动过二次验证才能解锁。
+    "idle_locked",
+})
+
 
 class SiteResult(NamedTuple):
     """分别保留请求动作的完成状态与登录证据，登录保号不能冒充签到。"""
@@ -43,7 +50,8 @@ class SiteResult(NamedTuple):
     message: str
     success: bool
     logged_in: bool = False
-    # 非空表示这是 Turnstile 分支的失败，并携带解盾服务的错误码；决定登录回退、重试与通知分类。
+    # 失败码：解盾服务码（TRANSIENT_CODES）或站点自带码（SITE_FAILURE_CODES）。非空表示不要再做登录回退，
+    # 并参与重试与通知分类。
     code: str = ""
 
     @property
@@ -477,6 +485,64 @@ def slide_gate_token_url(script_source: str, page_url: Optional[str] = None) -> 
     if page_url and not urlsplit(token_url).scheme:
         token_url = urljoin(page_url, token_url)
     return token_url, match.group("name")
+
+def proxy_host_of(proxy: str) -> Optional[str]:
+    """与宿主 cfsolve._strip_credentials 同式：去掉代理串里的凭据，只留协议、主机与端口。"""
+    scheme, separator, rest = (proxy or "").partition("://")
+    if not separator:
+        return proxy or ""
+    _, _, host_port = rest.rpartition("@")
+    return f"{scheme}://{host_port}"
+
+
+def turnstile_failure_reason(code: str, exhausted: bool = False) -> str:
+    """
+    把解盾服务错误码映射为不含 unauthorized / token / 429 字样的用户文案；配置类指向宿主 cfsolve 配置。
+
+    通用 Turnstile 分支与自带 Turnstile 的站点处理器共用这一份映射，避免同码不同文案。
+    """
+    if code in {"queue_full", "queue_timeout", "shutting_down"}:
+        return "Turnstile 解盾服务繁忙" + ("，已重发一次仍未成功，请稍后重试" if exhausted else "，请稍后重试")
+    # 配置类：未配置、profile 未知、凭据 / 代理配置不对，都要改宿主配置才能通过。
+    if code == "not_configured":
+        return "Turnstile 签到需要宿主配置 cfsolve，请检查宿主 cfsolve 配置"
+    if code in {"unauthorized", "unknown_profile", "proxy_required", "invalid_proxy"}:
+        return "Turnstile 解盾服务配置错误，请检查宿主 cfsolve 配置"
+    # 老宿主门面只能拿到 identity()=None，分不清是未配置还是不可达，统一提示检查配置。
+    if code == "identity_unavailable":
+        return "Turnstile 解盾身份不可用，请检查宿主 cfsolve 配置"
+    if code in {"service_unreachable", "invalid_response"}:
+        return "Turnstile 解盾服务不可达，请稍后重试"
+    # 插件本地核对失败：解盾成功但身份 / 出口与本次请求不一致，或服务没给出 token。
+    if code == "identity_mismatch":
+        return "Turnstile 解盾身份与本次请求不一致，已丢弃解盾结果，请检查宿主 cfsolve 配置"
+    if code == "proxy_mismatch":
+        return "Turnstile 解盾出口与本次请求的代理不一致，已丢弃解盾结果，请检查站点代理与宿主 cfsolve 配置"
+    if code == "empty_token":
+        return "Turnstile 解盾服务未返回有效结果，请稍后重试"
+    if code == "confirm_failed":
+        return "Turnstile 签到已提交但未确认到签到成功状态"
+    # Turnstile 分支自己的请求被站点拒绝；状态码只进日志。
+    if code == "probe_http_error":
+        return "Turnstile 探测请求被站点拒绝，请稍后重试或打开站点浏览器仿真"
+    if code == "submit_challenged":
+        return "签到提交被 Cloudflare 挑战，本插件不支持，请打开浏览器仿真"
+    if code == "submit_http_error":
+        return "签到提交被站点拒绝，请稍后重试或打开站点浏览器仿真"
+    if code == "unsupported_challenge":
+        return "Turnstile 解盾服务不支持该站构建，请联系运维"
+    if code == TURNSTILE_UNSUPPORTED_CODE:
+        return "该站 Turnstile 形态暂不支持，请反馈给开发者"
+    if code == "challenge_page_not_cleared":
+        return "签到页被 Cloudflare 挑战，请打开站点浏览器仿真"
+    if code == "invalid_request":
+        return "Turnstile 签到请求构造错误，请反馈"
+    if code in {"payload_too_large", "not_found", "method_not_allowed"}:
+        return "Turnstile 解盾服务地址或版本不匹配"
+    if exhausted or code in {"solve_timeout", "upstream_unreachable", "cloudflare_rejected", "internal_error"}:
+        return "Turnstile 解盾失败" + ("，已重发一次仍未成功，请稍后重试" if exhausted else "，请稍后重试")
+    return "Turnstile 解盾失败"
+
 
 def solve_failure_is_transient(code: str) -> bool:
     """

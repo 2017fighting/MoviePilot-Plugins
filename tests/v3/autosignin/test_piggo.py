@@ -1,8 +1,9 @@
 """猪猪网页签到：Token 换签名密钥、HMAC 请求签名、当日状态查询与需要人机验证时的明确失败。"""
 
 import json
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -12,7 +13,7 @@ from ruamel.yaml import CommentedMap
 import app.plugins.autosignin.sites.piggo as piggo
 from app.plugins.autosignin import AutoSignIn
 from app.plugins.autosignin.notification import _failure_reason
-from app.plugins.autosignin.result import SiteResult
+from app.plugins.autosignin.result import SiteResult, solve_failure_is_transient
 from app.plugins.autosignin.sites.piggo import Piggo
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "sites"
@@ -21,6 +22,10 @@ _API = "https://piggo.me/v1/web"
 _SIGN_URL = f"{_API}/auth/sign"
 _CALENDAR_URL = f"{_API}/calendar"
 _ATTENDANCE_URL = f"{_API}/calendar/attendance"
+# 签到对话框渲染在 SPA 日历路由上，解盾前读的就是这个壳页面。
+_PAGE_URL = "https://piggo.me/calendar"
+_SOLVER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36"
+_SOLVE_PROXY = "http://proxy.example:8080"
 
 
 def _site(**changes) -> CommentedMap:
@@ -45,12 +50,13 @@ def _calendar(name):
 
 @pytest.fixture
 def api(monkeypatch):
-    """auth/sign、calendar、attendance 全部由替身回放，不访问真实站点。"""
+    """auth/sign、calendar、attendance 与 SPA 壳全部由替身回放，不访问真实站点。"""
     monkeypatch.setattr(piggo, "settings", SimpleNamespace(PROXY={"https": "proxy"}))
     responses = {
         _SIGN_URL: _response({"code": 0, "data": {"sign": _SIGN, "online": True}, "msg": "ok"}),
         _CALENDAR_URL: _response(_calendar("piggo_calendar_before.json")),
         _ATTENDANCE_URL: _response(_calendar("piggo_calendar_after.json")),
+        _PAGE_URL: _response("<html><body>猪猪</body></html>"),
     }
     client = Mock()
     client.get_res.side_effect = lambda url, **kwargs: responses[url]
@@ -61,6 +67,38 @@ def api(monkeypatch):
     monkeypatch.setattr(piggo, "time", fixed)
     monkeypatch.setattr(piggo, "secrets", fixed)
     return SimpleNamespace(responses=responses, client=client, factory=factory)
+
+
+def _identity_result(ok=True, code="", user_agent=_SOLVER_UA):
+    """按宿主门面 query_identity() 的 CfSolveResult 形状构造身份查询结果。"""
+    return SimpleNamespace(ok=ok, code=code, retryable=False, user_agent=user_agent if ok else "")
+
+
+def _solved(token="tok-1", ok=True, code="", user_agent=_SOLVER_UA, proxy_host=_SOLVE_PROXY):
+    """按宿主门面 CfSolveResult 形状构造解盾结果。"""
+    return SimpleNamespace(ok=ok, code=code, retryable=False, retry_with="none", request_id="req-1",
+                           proxy_host=proxy_host, user_agent=user_agent,
+                           turnstile=SimpleNamespace(token=token, response_field_name="cf-turnstile-response"))
+
+
+@pytest.fixture
+def cloudflare(monkeypatch):
+    """注入最小 app.sdk.cloudflare 假门面：身份、出口、解盾结果都由用例决定。
+
+    `_cloudflare()` 用 `from app.sdk import cloudflare`，会优先取包上的同名属性，因此除了替换
+    sys.modules 还得替换属性，否则先 import 过真模块的用例会把假门面遮掉。
+    """
+    import app.sdk as sdk_package
+
+    facade = ModuleType("app.sdk.cloudflare")
+    facade.identity = Mock(return_value=SimpleNamespace(profile="chrome-158-windows", user_agent=_SOLVER_UA))
+    facade.query_identity = Mock(return_value=_identity_result())
+    facade.proxy_url = Mock(return_value=_SOLVE_PROXY)
+    facade.solve_turnstile = Mock(return_value=_solved())
+    facade.solve_clearance = Mock()
+    monkeypatch.setitem(sys.modules, "app.sdk.cloudflare", facade)
+    monkeypatch.setattr(sdk_package, "cloudflare", facade, raising=False)
+    return facade
 
 
 def _headers(call):
@@ -144,15 +182,80 @@ def test_sign_without_key_fails(api):
     assert Piggo().signin(_site())[1] == "签到失败，没有权限访问该页面，已记录本次操作！"
 
 
-def test_captcha_required_reports_unsupported_clearly(api):
-    """首次签到被站点要求 Turnstile：明确报不支持并归「验证码」类，不重试、不判成功。"""
-    api.responses[_ATTENDANCE_URL] = _response({"code": 422, "data": {"message": "请完成人机验证", "need_captcha": True,
-                                                                       "site_captcha": True}, "msg": "请完成人机验证"},
-                                                status=422)
+def test_first_checkin_solves_turnstile_and_resubmits_with_solver_identity(api, cloudflare):
+    """首次签到 422：读壳页面交 cfsolve 解 token，再用解盾身份 UA 与同一出口带 captcha 重提。"""
+    api.client.post_res.side_effect = [_response(_calendar("piggo_attendance_captcha.json"), status=422),
+                                       _response(_calendar("piggo_calendar_after.json"))]
+    assert Piggo().signin(_site()) == (True, "签到成功，获得 10 魔力，连续 1 天")
+
+    # 解盾：壳页面交给服务（page_source=html），sitekey 是抓包锁下的那枚，出口由 cfsolve 解析。
+    solve = cloudflare.solve_turnstile.call_args
+    assert solve.args == (_PAGE_URL,)
+    assert solve.kwargs["html"].startswith("<html>")
+    assert solve.kwargs["sitekey"] == Piggo._turnstile_sitekey == "0x4AAAAAAFuYIu9rTvMQfLn5"
+    assert solve.kwargs["proxy"] == _SOLVE_PROXY and solve.kwargs["timeout"] == Piggo._turnstile_solve_limit
+    cloudflare.proxy_url.assert_called_once_with(use_proxy=True, proxies={"https": "proxy"})
+
+    # 两次提交都是同一个签到接口；第二次只多了 captcha 字段。
+    first, second = api.client.post_res.call_args_list
+    assert first.kwargs["json"] == {"ymd": "2026-12-06"}
+    assert second.kwargs["json"] == {"ymd": "2026-12-06", "captcha": "tok-1"}
+    # 带 token 的提交切到解盾身份 UA 与 cfsolve 出口，签名头仍然齐全。
+    options = api.factory.call_args_list[-1].kwargs
+    assert options["headers"]["User-Agent"] == _SOLVER_UA
+    assert options["proxies"] == {"http": _SOLVE_PROXY, "https": _SOLVE_PROXY}
+    assert options["headers"]["X-Spa-Hmac"] == Piggo._spa_hmac(
+        _SIGN, "post", "/v1/web/calendar/attendance", "1796536476", "73bc0b8924fa7b664d339d2052bdb2ae")
+
+
+def test_solved_token_rejected_by_site_is_not_resent(api, cloudflare):
+    """解盾后再被 422 直接失败：站点拒绝不重发，也不白花第二次解盾。"""
+    api.responses[_ATTENDANCE_URL] = _response(_calendar("piggo_attendance_captcha.json"), status=422)
+    assert Piggo().signin(_site()) == (False, "签到失败，人机验证未通过")
+    assert cloudflare.solve_turnstile.call_count == 1
+    assert api.client.post_res.call_count == 2
+
+
+def test_missing_cfsolve_facade_points_at_configuration(api, monkeypatch):
+    """宿主没有 cfsolve 门面时明确指向配置，不提交无 captcha 的签到。"""
+    monkeypatch.setattr(Piggo, "_cloudflare", staticmethod(lambda: None))
+    api.responses[_ATTENDANCE_URL] = _response(_calendar("piggo_attendance_captcha.json"), status=422)
     result = Piggo().signin(_site())
-    assert result[0] is False and "人机验证" in result[1] and "暂不支持" in result[1]
-    assert _failure_reason(SiteResult("猪猪", result[1], False)) == "验证码获取或校验失败"
-    api.client.post_res.assert_called_once()
+    assert isinstance(result, SiteResult) and result.success is False and "cfsolve" in result.message
+    assert api.client.post_res.call_count == 1
+
+
+@pytest.mark.parametrize("identity_code", ["not_configured", "unknown_profile", "service_unreachable"])
+def test_identity_failure_keeps_code_and_specific_reason(api, cloudflare, identity_code):
+    """身份查询失败带出错误码：配置类与不可达类各自的文案不同，且不再提交签到。"""
+    cloudflare.query_identity = Mock(return_value=_identity_result(ok=False, code=identity_code))
+    api.responses[_ATTENDANCE_URL] = _response(_calendar("piggo_attendance_captcha.json"), status=422)
+    result = Piggo().signin(_site())
+    assert isinstance(result, SiteResult) and result.code == identity_code and result.success is False
+    assert ("cfsolve 配置" in result.message) is (identity_code != "service_unreachable")
+    assert api.client.post_res.call_count == 1
+
+
+def test_solver_identity_mismatch_discards_token(api, cloudflare):
+    """服务回显的 UA 与本次提交身份不一致时丢弃 token，不带它去提交。"""
+    cloudflare.solve_turnstile = Mock(return_value=_solved(user_agent="Other/1.0"))
+    api.responses[_ATTENDANCE_URL] = _response(_calendar("piggo_attendance_captcha.json"), status=422)
+    result = Piggo().signin(_site())
+    assert isinstance(result, SiteResult) and result.code == "identity_mismatch"
+    assert api.client.post_res.call_count == 1
+
+
+def test_idle_locked_is_reported_once_without_retry(api):
+    """页面闲置锁定（423）直接带码失败：不重试、不再请求接口，文案提示手动解锁。"""
+    api.responses[_SIGN_URL] = _response({"code": 0, "data": {"code": "idle_locked"}, "msg": "页面已锁定，请验证身份"},
+                                         status=423)
+    result = Piggo().signin(_site())
+    assert isinstance(result, SiteResult)
+    assert result.message == "签到失败，站点处于闲置锁定，请先手动登录站点解锁"
+    assert result.code == "idle_locked" and solve_failure_is_transient(result.code) is False
+    assert api.client.get_res.call_count == 1
+    # 站点自带码不被当成解盾服务异常，通知摘要按文案单独归类。
+    assert _failure_reason(result) == "站点闲置锁定，需手动解锁"
 
 
 def test_rate_limit_and_http_errors_keep_status(api):

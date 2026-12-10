@@ -18,9 +18,10 @@ from app.sdk.network import SitesHelper
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.plugins.autosignin.notification import build_notification_content
-from app.plugins.autosignin.result import (SiteResult, TURNSTILE_UNSUPPORTED_CODE, detect_turnstile_shape,
+from app.plugins.autosignin.result import (SiteResult, detect_turnstile_shape,
                                           has_login_evidence, has_login_form, has_signin_evidence,
-                                          is_challenge_page, merge_failure_messages, page_summary, solve_failure_is_transient)
+                                          is_challenge_page, merge_failure_messages, page_summary, proxy_host_of,
+                                          solve_failure_is_transient, turnstile_failure_reason)
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 from app.sdk.utilities import StringUtils
@@ -42,7 +43,7 @@ class AutoSignIn(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "3.0.21"
+    plugin_version = "3.0.22"
     # 插件作者
     plugin_author = "thsrite"
     # 作者主页
@@ -1933,11 +1934,11 @@ class AutoSignIn(_PluginBase):
         if (site_module and hasattr(site_module, "signin")
                 and not api_only):
             try:
-                state, message = site_module().signin(site_info)
+                returned = site_module().signin(site_info)
             except Exception as e:
                 traceback.print_exc()
-                state, message = False, f"签到失败：{str(e)}"
-            result = self._site_result(site_info.get("name"), state, message, "签到")
+                returned = (False, f"签到失败：{str(e)}")
+            result = self._handler_result(site_info.get("name"), returned, "签到")
         elif not api_only and str(site_info.get("cookie") or "").strip():
             # 连接检测只提供登录证据；有网页会话时仍须真正请求签到入口。
             result = self.__signin_base(site_info)
@@ -1972,6 +1973,19 @@ class AutoSignIn(_PluginBase):
         else:
             SiteOper().fail(domain)
         return result
+
+    @classmethod
+    def _handler_result(cls, site_name: str, returned: Any, action: str) -> SiteResult:
+        """
+        统一站点处理器的返回值：专用处理器可以直接给出带失败码的 SiteResult，其余仍为 (state, message)。
+
+        直接返回 SiteResult 的场景都需要自带失败码才能正确分流（如站点闲置锁定不可重试），
+        此时文案与完成状态由处理器自己保证，不再过 _site_result 的动作前缀归一化。
+        """
+        if isinstance(returned, SiteResult):
+            return returned
+        state, message = returned
+        return cls._site_result(site_name, state, message, action)
 
     @staticmethod
     def _site_result(site_name: str, state: bool, message: str, action: str) -> SiteResult:
@@ -2228,56 +2242,12 @@ class AutoSignIn(_PluginBase):
     @staticmethod
     def __proxy_host_of(proxy: str) -> Optional[str]:
         """与宿主 cfsolve._strip_credentials 同式：去掉代理串里的凭据，只留协议、主机与端口。"""
-        scheme, separator, rest = (proxy or "").partition("://")
-        if not separator:
-            return proxy or ""
-        _, _, host_port = rest.rpartition("@")
-        return f"{scheme}://{host_port}"
+        return proxy_host_of(proxy)
 
     @staticmethod
     def __turnstile_reason(code: str, exhausted: bool = False) -> str:
-        """把解盾服务错误码映射为不含 unauthorized / token / 429 字样的用户文案；配置类指向宿主 cfsolve 配置。"""
-        if code in {"queue_full", "queue_timeout", "shutting_down"}:
-            return "Turnstile 解盾服务繁忙" + ("，已重发一次仍未成功，请稍后重试" if exhausted else "，请稍后重试")
-        # 配置类：未配置、profile 未知、凭据 / 代理配置不对，都要改宿主配置才能通过。
-        if code == "not_configured":
-            return "Turnstile 签到需要宿主配置 cfsolve，请检查宿主 cfsolve 配置"
-        if code in {"unauthorized", "unknown_profile", "proxy_required", "invalid_proxy"}:
-            return "Turnstile 解盾服务配置错误，请检查宿主 cfsolve 配置"
-        # 老宿主门面只能拿到 identity()=None，分不清是未配置还是不可达，统一提示检查配置。
-        if code == "identity_unavailable":
-            return "Turnstile 解盾身份不可用，请检查宿主 cfsolve 配置"
-        if code in {"service_unreachable", "invalid_response"}:
-            return "Turnstile 解盾服务不可达，请稍后重试"
-        # 插件本地核对失败：解盾成功但身份 / 出口与本次请求不一致，或服务没给出 token。
-        if code == "identity_mismatch":
-            return "Turnstile 解盾身份与本次请求不一致，已丢弃解盾结果，请检查宿主 cfsolve 配置"
-        if code == "proxy_mismatch":
-            return "Turnstile 解盾出口与本次请求的代理不一致，已丢弃解盾结果，请检查站点代理与宿主 cfsolve 配置"
-        if code == "empty_token":
-            return "Turnstile 解盾服务未返回有效结果，请稍后重试"
-        if code == "confirm_failed":
-            return "Turnstile 签到已提交但未确认到签到成功状态"
-        # Turnstile 分支自己的请求被站点拒绝；状态码只进日志。
-        if code == "probe_http_error":
-            return "Turnstile 探测请求被站点拒绝，请稍后重试或打开站点浏览器仿真"
-        if code == "submit_challenged":
-            return "签到提交被 Cloudflare 挑战，本插件不支持，请打开浏览器仿真"
-        if code == "submit_http_error":
-            return "签到提交被站点拒绝，请稍后重试或打开站点浏览器仿真"
-        if code == "unsupported_challenge":
-            return "Turnstile 解盾服务不支持该站构建，请联系运维"
-        if code == TURNSTILE_UNSUPPORTED_CODE:
-            return "该站 Turnstile 形态暂不支持，请反馈给开发者"
-        if code == "challenge_page_not_cleared":
-            return "签到页被 Cloudflare 挑战，请打开站点浏览器仿真"
-        if code == "invalid_request":
-            return "Turnstile 签到请求构造错误，请反馈"
-        if code in {"payload_too_large", "not_found", "method_not_allowed"}:
-            return "Turnstile 解盾服务地址或版本不匹配"
-        if exhausted or code in {"solve_timeout", "upstream_unreachable", "cloudflare_rejected", "internal_error"}:
-            return "Turnstile 解盾失败" + ("，已重发一次仍未成功，请稍后重试" if exhausted else "，请稍后重试")
-        return "Turnstile 解盾失败"
+        """把解盾服务错误码映射为用户文案；映射本身在 result.py，与站点处理器共用一份。"""
+        return turnstile_failure_reason(code, exhausted=exhausted)
 
     def login_site(self, site_info: CommentedMap) -> SiteResult:
         """
@@ -2302,15 +2272,15 @@ class AutoSignIn(_PluginBase):
         if (site_module and hasattr(site_module, "login")
                 and not self._api_login_preferred(site_info, site_module, "login")):
             try:
-                state, message = site_module().login(site_info)
+                returned = site_module().login(site_info)
             except Exception as e:
                 traceback.print_exc()
-                state, message = False, f"模拟登录失败：{str(e)}"
-        else:
-            api_result = self._api_login_result(site_info)
-            if api_result is not None:
-                return api_result
-            state, message = self.__login_base(site_info)
+                returned = (False, f"模拟登录失败：{str(e)}")
+            return self._handler_result(site_info.get("name"), returned, "模拟登录")
+        api_result = self._api_login_result(site_info)
+        if api_result is not None:
+            return api_result
+        state, message = self.__login_base(site_info)
         return self._site_result(site_info.get("name"), state, message, "模拟登录")
 
     @staticmethod
