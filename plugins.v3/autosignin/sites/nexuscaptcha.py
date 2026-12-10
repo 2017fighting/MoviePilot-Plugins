@@ -122,10 +122,15 @@ class _NexusCaptcha(_ISiteSigninHandler):
                 break
             image_url, imagehash, hidden_inputs = form
 
-            remaining_calls = MAX_CAPTCHA_CALLS - captcha_calls
-            ocr_result, used = self._captcha_text(site, image_url, site_cookie, ua, deadline, remaining_calls)
-            captcha_calls += used
-            if not ocr_result:
+            # 站点把答案写在签到页脚本里时（思齐）直接取用，不再花费一次 OCR 调用。
+            captcha = self._page_captcha(html_text, imagehash)
+            if captcha:
+                logger.debug(f"{site} 签到页内联验证码：{captcha}")
+            else:
+                remaining_calls = MAX_CAPTCHA_CALLS - captcha_calls
+                captcha, used = self._captcha_text(site, image_url, site_cookie, ua, deadline, remaining_calls)
+                captcha_calls += used
+            if not captcha:
                 message = '签到失败：未获取到验证码'
                 if attempt < MAX_SUBMITS and captcha_calls < MAX_CAPTCHA_CALLS:
                     logger.info(f'{site} 未识别到六位验证码，重新获取签到表单（第 {attempt + 1} 轮）')
@@ -137,7 +142,7 @@ class _NexusCaptcha(_ISiteSigninHandler):
 
             # 站点在 GET 时轮换的会话 cookie 以响应为准；不修改用户保存的配置。
             cookie = self._merged_cookie(site_cookie, page_res)
-            data = {**hidden_inputs, 'imagehash': imagehash, 'imagestring': ocr_result}
+            data = {**hidden_inputs, 'imagehash': imagehash, 'imagestring': captcha}
             sign_res = RequestUtils(cookies=cookie, ua=ua, proxies=proxies,
                                     timeout=self._request_timeout(timeout, deadline),
                                     referer=signin_url).post_res(url=signin_url, data=data)
@@ -183,6 +188,17 @@ class _NexusCaptcha(_ISiteSigninHandler):
                       for node in form.xpath(".//input[@type='hidden' and @name and @name != 'imagehash']")}
             return urljoin(page_url, images[0]), imagehash[0], hidden
         return None
+
+    @classmethod
+    def _page_captcha(cls, html_text: str, imagehash: str) -> str:
+        """
+        从签到页正文里取验证码答案：默认站点没有这个泄露，返回空串让调用方走 OCR。
+
+        :param html_text: 签到页正文
+        :param imagehash: 表单里与验证码图绑定的 imagehash
+        :return: 页面内联的答案；取不到时为空串
+        """
+        return ""
 
     @staticmethod
     def _merged_cookie(site_cookie: str, page_res) -> str:

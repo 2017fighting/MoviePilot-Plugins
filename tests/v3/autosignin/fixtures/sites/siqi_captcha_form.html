@@ -1,0 +1,67 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<meta name="generator" content="NexusPHP" />
+<title>思齐 :: 签到 高清图书站 - Powered by NexusPHP</title>
+<link rel="stylesheet" href="styles/mediumfont.css" type="text/css" />
+</head>
+<body>
+<table class="mainouter" width="1200" cellspacing="0" cellpadding="5" align="center">
+<tr><td class="embedded">
+<table class="main" width="1200" border="0" cellspacing="0" cellpadding="0"><tr><td class="embedded">
+</td></tr></table>
+<table id="info_block" class="bottom" width="100%" cellspacing="0" cellpadding="0"><tr>
+<td class="bottom" align="left"><span class="medium">
+欢迎回来, <span class="nowrap"><a href="userdetails.php?id=100000" class="UserName"><b>user</b></a></span>
+<br />[<a href="logout.php">退出</a>]
+[<a href="usercp.php">控制面板</a>]
+<font class="color_bonus">魔力值 [<a href="mybonus.php">使用</a>]: 1,088.0 <a href="attendance.php" class="faqlink">[签到得魔力]</a> <a href="medal.php">[勋章]</a>
+</span></td>
+</tr></table>
+</td></tr>
+
+<tr><td id="outer" align="center" class="outer" style="padding-top: 20px; padding-bottom: 20px">
+<table class="main" width="1200" border="0" cellspacing="0" cellpadding="0"><tr><td class="embedded" ><h2 align="left">签到</h2><table width="100%" border="1" cellspacing="0" cellpadding="10"><tr><td class="text" >
+<table width="100%" border="1" cellspacing="0" cellpadding="10"><tbody><tr><td class="text">
+<div style="margin-top: 20px; text-align: center;">
+<form method="post" action="attendance.php" autocomplete="off" id="attendance-form">
+    <table class="att-captcha">
+        <tr><td class="rowhead">验证图片：</td><td align="left"><img src="image.php?action=regimage&amp;imagehash=07e29046386f2e6c20e40ebd0c1c9259&amp;secret=" border="0" alt="CAPTCHA" /></td></tr><tr><td class="rowhead">验证码：</td><td align="left"><input type="text" autocomplete="off" style="width: 180px; border: 1px solid gray" name="imagestring" value="" id="captcha-input" /><input type="hidden" name="imagehash" value="07e29046386f2e6c20e40ebd0c1c9259" /></td></tr>        <tr>
+            <td class="rowhead"></td>
+            <td class="rowfollow" align="right">
+                <!-- <div class="countdown" id="countdown">2秒后自动验证并签到</div> -->
+                <input type="submit" class="btn" value="验证并签到" id="submit-btn" />
+            </td>
+        </tr>
+    </table>
+</form>
+</div>
+</td></tr></tbody></table></td></tr></table>
+</td></tr></table>
+</td></tr></table>
+<script>
+    // 自动填写验证码和倒计时功能
+    window.addEventListener('DOMContentLoaded', function() {
+        var captchaInput = document.getElementById('captcha-input');
+        var submitBtn = document.getElementById('submit-btn');
+        var countdownDiv = document.getElementById('countdown');
+        var form = document.getElementById('attendance-form');
+
+        // 自动填写验证码
+        var captchaString = 'EB4PH3';
+        if (captchaInput) {
+            captchaInput.value = captchaString;
+            captchaInput.focus();
+        }
+
+        // 3秒倒计时后自动提交
+        // var countdown = 2;
+        // var timer = setInterval(function() {
+        //     countdown--;
+        //     ...
+        // }, 1000);
+    });
+</script>
+<div id="footer"><div align="center"> (c)  <a href="https://si-qi.xyz" target="_self">思齐</a> 2025-2026 Powered by <a href="aboutnexus.php">NexusPHP</a></div></div>
+</body></html>
