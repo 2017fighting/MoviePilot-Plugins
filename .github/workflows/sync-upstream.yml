@@ -2,12 +2,18 @@ name: Sync Upstream
 
 # 自动同步上游 jxxghp/MoviePilot-Plugins 的更新到本 fork。
 # 策略：fetch upstream -> 尝试 merge。
-#   - 干净 merge：自动 push 到 main（用默认 GITHUB_TOKEN 即可）。
-#   - 有冲突：推送 sync-upstream 分支，并用 SYNC_TOKEN(PAT) 自动开 PR 供人工解决。
-#             若未配置 SYNC_TOKEN，则因 GITHUB_TOKEN 无法创建 PR，改为报错并给出手动开 PR 的链接。
+#   - 干净 merge：自动 push 到 main。
+#   - 有冲突：推送 sync-upstream 分支，并自动开/刷新 PR 供人工解决。
 #
-# 启用冲突自动开 PR：在 仓库 Settings > Secrets and variables > Actions 添加
-#   SYNC_TOKEN = 一个 Personal Access Token（classic 需 repo 权限，或 fine-grained 授予本仓库 contents:write、pull-requests:write）。
+# 建 PR 只用默认 GITHUB_TOKEN：本文件的 permissions 已含 pull-requests: write，
+# 且仓库设置 Settings > Actions > General > «Allow GitHub Actions to create and approve pull requests»
+# 需为开启状态（可用 gh api repos/<owner>/<repo>/actions/permissions/workflow 查看
+# can_approve_pull_request_reviews）。不依赖任何 PAT。
+#
+# 可选：GITHUB_TOKEN 创建的 PR 不会触发其他 workflow（防递归）。若希望 sync PR 上跑 CI，
+# 可添加 SYNC_TOKEN(PAT，需 Pull requests: write)，并把下面 Sync 步骤的 GH_TOKEN 改成
+#   ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+# PAT 权限不足时会退回「必须靠它」的老行为并直接失败，所以要么给足权限，要么不配。
 
 on:
   schedule:
@@ -53,9 +59,9 @@ jobs:
       - name: Sync (merge or open sync PR)
         if: steps.check.outputs.has_updates == 'true'
         env:
-          # 优先用 PAT；未配置 SYNC_TOKEN 时回退到 GITHUB_TOKEN（仅够 push，无法创建 PR）
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
-          HAS_PAT: ${{ secrets.SYNC_TOKEN != '' }}
+          # 默认用 GITHUB_TOKEN（含 pull-requests: write，仓库设置允许 Actions 建 PR）。
+          # 想用只触发 CI 的 PAT 时，按文件头的说明改成本地覆盖写法。
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
 
@@ -73,30 +79,27 @@ jobs:
           git checkout -B "$SYNC_BRANCH" upstream/main
           git push --force origin "$SYNC_BRANCH"
 
-          if [ "$HAS_PAT" = "true" ]; then
-            printf '%s\n' \
-              '## ⬆️ 同步上游 jxxghp/MoviePilot-Plugins' \
-              '' \
-              '此 PR 由 `Sync Upstream` workflow 自动创建/刷新，用于把上游更新合入 `main`。' \
-              '' \
-              '- 含有**需要手动解决冲突**的文件（常见于 `package.v2.json`、`traktcleaner` 等双方都改过的地方）。' \
-              '- 请在 GitHub 的 *Resolve conflicts* 界面处理后再合并。' \
-              '- 合并后下一次定时检查将回到「干净自动同步」状态。' \
-              > /tmp/pr-body.md
+          printf '%s\n' \
+            '## ⬆️ 同步上游 jxxghp/MoviePilot-Plugins' \
+            '' \
+            '此 PR 由 `Sync Upstream` workflow 自动创建/刷新，用于把上游更新合入 `main`。' \
+            '' \
+            '- 含有**需要手动解决冲突**的文件（常见于 `package.v2.json`、`traktcleaner` 等双方都改过的地方）。' \
+            '- 请在 GitHub 的 *Resolve conflicts* 界面处理后再合并。' \
+            '- 合并后下一次定时检查将回到「干净自动同步」状态。' \
+            > /tmp/pr-body.md
 
-            existing_pr="$(gh pr list --base main --head "$SYNC_BRANCH" --state open --json number -q '.[0].number // empty' 2>/dev/null || true)"
+          existing_pr="$(gh pr list --base main --head "$SYNC_BRANCH" --state open --json number -q '.[0].number // empty' 2>/dev/null || true)"
 
-            if [ -n "$existing_pr" ]; then
-              gh pr edit "$existing_pr" --body-file /tmp/pr-body.md
-              gh pr comment "$existing_pr" --body "🔄 上游有新更新，冲突已刷新，请重新解决后合并。"
-              echo "::notice::Refreshed existing sync PR #$existing_pr."
-            else
-              gh pr create --base main --head "$SYNC_BRANCH" \
-                --title "⬆️ 同步上游 jxxghp/MoviePilot-Plugins" \
-                --body-file /tmp/pr-body.md
-              echo "::notice::Created new sync PR for conflict resolution."
-            fi
-          else
-            echo "::error::检测到冲突并已推送 sync-upstream 分支，但默认 GITHUB_TOKEN 无法创建 PR。请任选其一：(1) 在仓库 Settings > Secrets > Actions 添加 SYNC_TOKEN(PAT) 后重跑以自动开 PR；(2) 手动打开 https://github.com/${GITHUB_REPOSITORY}/compare/main...sync-upstream 新建 PR 并解决冲突。"
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --body-file /tmp/pr-body.md
+            gh pr comment "$existing_pr" --body "🔄 上游有新更新，冲突已刷新，请重新解决后合并。"
+            echo "::notice::Refreshed existing sync PR #$existing_pr."
+          elif ! gh pr create --base main --head "$SYNC_BRANCH" \
+                 --title "⬆️ 同步上游 jxxghp/MoviePilot-Plugins" \
+                 --body-file /tmp/pr-body.md; then
+            echo "::error::冲突分支 $SYNC_BRANCH 已推送，但创建 PR 失败。请确认仓库设置 Settings > Actions > General > «Allow GitHub Actions to create and approve pull requests» 已开启（gh api repos/${GITHUB_REPOSITORY}/actions/permissions/workflow 的 can_approve_pull_request_reviews）；也可手动打开 https://github.com/${GITHUB_REPOSITORY}/compare/main...sync-upstream 新建 PR 并解决冲突。"
             exit 1
+          else
+            echo "::notice::Created new sync PR for conflict resolution."
           fi
