@@ -480,7 +480,8 @@ def test_identity_failure_enters_notification_and_retry_by_class(monkeypatch, cl
     assert saved["retry"] == expected_retry
     assert saved["results"]["1"]["code"] == code
     rich = plugin.post_message.call_args.kwargs["rich_content"]
-    assert [(block.title, block.text) for block in rich.blocks[3:-1]] == [(expected_category, "测试站" + (" ↻" if expected_retry else ""))]
+    assert [block.title for block in rich.blocks] == ["登录或访问失败 · 1"]
+    assert rich.blocks[0].text == f"{expected_category}：测试站" + (" ↻" if expected_retry else "")
 
 
 @pytest.mark.parametrize("proxy_host,expected_code,submits", [
@@ -533,4 +534,4 @@ def test_proxy_mismatch_is_persistent_and_goes_to_solve_service_category():
     assert solve_failure_is_transient("proxy_mismatch") is False
     failure = SiteResult("测试站", "签到失败，Turnstile 解盾出口与本次请求的代理不一致，已丢弃解盾结果", False, code="proxy_mismatch")
     content = build_notification_content("2026-12-01", "签到", [failure], 1, [], [1])
-    assert [(block.title, block.text) for block in content.blocks[3:-1]] == [("解盾服务异常", "测试站")]
+    assert [(block.title, block.text) for block in content.blocks] == [("登录或访问失败 · 1", "解盾服务异常：测试站")]

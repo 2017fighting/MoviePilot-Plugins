@@ -1,4 +1,20 @@
 {
+  "EpisodeFill": {
+    "name": "智能元数据补全",
+    "description": "按媒体库或文件夹补齐电影和电视剧分集的标题、简介及分集剧照，保留已有资料。支持试跑、NFO 备份和 Emby 单项刷新。",
+    "labels": "媒体库,刮削,Emby",
+    "version": "1.3.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/EpisodeFill.png",
+    "author": "formqi",
+    "level": 1,
+    "system_version": ">=3.3.5,<4",
+    "history": {
+      "v1.3.0": "支持整理后延迟补刮、增量分页、按字段补全、失败重试、进度与备份恢复，优先使用 Emby 和 TMDB API。",
+      "v1.2.0": "按媒体库或子目录补齐已有 NFO 缺失字段，支持手动试跑、定时检查、备份和单项刷新。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/episodefill/README.md",
+    "release": true
+  },
   "SimpleMovieCalendar": {
     "name": "简单观影日历",
     "description": "查看电影数字版、蓝光和国内电影流媒体上线时间，可手动添加到MP首页仪表盘方便查看。",
@@ -71,12 +87,13 @@
     "name": "站点自动签到",
     "description": "自动模拟登录、签到站点。",
     "labels": "站点",
-    "version": "3.0.22",
+    "version": "3.0.23",
     "icon": "signin.png",
     "author": "thsrite",
     "level": 2,
     "release": true,
     "history": {
+      "v3.0.23": "合并上游：富文本通知改为紧凑统计表加可折叠分组，改以「字段 + 底部说明」呈现，并接入插件通知模板能力（声明签到、模拟登录两类通知及其预览样本与模板变量），需要 MoviePilot v3.3.6 及以上；新增北洋园（tjupt）改版后的模拟登录检测（改用站点 v2 API）与新版签到（API 出题、豆瓣海报比对答题并缓存答案，注意站点签到规则明确禁止使用自动化脚本/程序签到）；保留本仓库的解盾服务错误码分类与站点自带失败码分流。",
       "v3.0.22": "新增思齐（si-qi.xyz）NexusPHP 图片验证码签到：验证码答案内联在签到页脚本（captchaString）里，优先直读，取不到回退宿主 OCR；成功以“恭喜，已成功签到！”或已签到页的“签到已得 N”确认。猪猪（piggo.me）首次签到改为支持 Cloudflare Turnstile：把签到对话框所在的日历页面交给宿主 cfsolve 解盾，携 captcha 字段以解盾身份 UA 与出口重提，解盾后仍被拒不重发；页面闲置锁定（HTTP 423）改为直接报错并跳过重试。站点处理器可直接返回带失败码的 SiteResult，通知分类区分站点自有码与解盾服务码。",
       "v3.0.21": "新增猪猪（piggo.me）网页签到：用站点 Token（浏览器登录态 JWT）以 Bearer 调 /v1/web/auth/sign 换签名密钥，按前端算法对日历与签到接口附加 HMAC-SHA256 签名（X-Spa-Hmac），先查当日状态再提交签到；首次签到被站点要求 Turnstile 验证码（sitekey 由 WebSocket 推送）时明确报不支持，当天已签到不受影响；仅配置 API Key 的站点仍由宿主实验室接口确认登录。Sunny 签到改为优先使用站点 Token（Bearer，自动补前缀并去重），未配置 Token 时回退 Cookie 换会话令牌；识别萝莉（mua.xloli.cc）等 NexusPHP 模板的「哇哦，签到成功啦！」「这是您签到的第 N 次」签到回执，容器型 Turnstile 提交后可正确回读确认",
       "v3.0.20": "新增海棠、自由农场、PlayLet 专用签到：海棠签到入口改为 attendance.php?action=sign 并从跳转文案确认结果；自由农场自动通过站点自建的滑动认证门控（形态变化时明确报不支持）；PlayLet 识别 NexusPHP 图片验证码后提交，验证码错误换图重试；通用签到在已登录但未确认时记录页面结构摘要日志，便于对照站点当前形态排查；Sunny 只配置 API Key 时明确提示签到需要站点 Cookie（签到接口不认 API Key）",
@@ -125,7 +142,7 @@
       "v2.5.1": "修复空签到失败问题",
       "v2.5": "MoviePilot V2 版本站点自动签到插件"
     },
-    "system_version": ">=3.2.6"
+    "system_version": ">=3.3.6"
   },
   "MediaDirWatcher": {
     "name": "目录新增监控刮削",
@@ -187,13 +204,14 @@
     "name": "Sportscult 比赛自动下载及简单刮削",
     "description": "添加 Sportscult 站点索引器，并可根据设置的球队名自动下载最新比赛，进行文件整理及简单的刮削；同时注册 AutoSports 媒体数据源，可在搜索中按体育比赛规则识别本站种子，在使用前务必查看配置说明：https://github.com/Sinterdial/MoviePilot-Plugins/blob/main/README.md",
     "labels": "站点",
-    "version": "3.1.1",
+    "version": "3.1.2",
     "icon": "https://raw.githubusercontent.com/Sinterdial/MoviePilot-Plugins/main/icons/autosports.png",
     "author": "Sinterdial",
     "level": 2,
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v3.1.2": "1. 新增「自动下载赛季范围」选项，支持选择最近一至三赛季并过滤旧赛季；2. 优化配置页栅格排版，避免单行留白；3. 修复部分杯赛赛季误判，并增强拆分日期与淘汰赛轮次识别；4. 优化对阵匹配、历史记录与已入库查重，避免同一场比赛重复下载；5. 无法识别轮次的种子改为直接跳过，不再以暂停状态添加下载",
       "v3.1.1": "1. 适配内置 Sportscult 索引器，优先使用宿主内置规则并在缺失或不可用时自动回退插件规则；2. 修复截帧误删同目录海报、重命名开关重置、空目录监控及非法正则等潜在运行异常；3. 优化日期与语言识别准确性，并支持同轮多场比赛独立择优、NFO 查重与精确历史删除；4. 完善实例状态隔离、在线赛程缓存过期刷新及配置表单输入体验",
       "v3.1.0": "1. 新增 AutoSports 媒体数据源，内置搜索可识别并下载 Sportscult 种子；2. 本站种子默认不受 MP 过滤规则限制，可用「内置搜索也按过滤规则筛选本站种子」开关改为遵循规则；3. 插件自动搜索不再套用 MP 种子过滤规则，避免 720p 或无分辨率比赛种子被误过滤；4. 历史记录支持分页（每页 35 条）并显示赛事 logo 与球队队徽；5. 重写球队名匹配（支持变音符号、比赛日期消歧），football-data.org 请求支持插件代理与失败缓存，已入库扫描增加短时缓存，索引器已存在时不再重复添加；6. 未配置 API key 时插件自动停止运行并提示；7. 代码结构重构：按识别、搜索、目录监控、页面四个子模块拆分，便于维护",
       "v3.0.1": "迁移至v3，使用SDK加载模块，优化自定义赛事的指引信息",
@@ -291,13 +309,14 @@
     "name": "站点刷流",
     "description": "自动托管多个站点刷流任务，并独立调度、统计与诊断。",
     "labels": "刷流,仪表板",
-    "version": "6.1.7",
+    "version": "6.1.8",
     "icon": "brush-flow.png",
     "author": "jxxghp,InfinityPacer,Seed680",
     "level": 2,
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v6.1.8": "开启删除促销过期的未完成下载后，未获取到促销截止时间的种子会在日志中提示并跳过，便于定位该项未生效的原因。",
       "v6.1.7": "修复单任务动态删种在候选为空时可能误删任务范围外的种子，兜底清理仅处理本轮允许删除的种子。",
       "v6.1.6": "修复间接下载接口以 HTTP 200 返回错误 JSON 时被误传给下载器，并对失败候选退避至次日。",
       "v6.1.5": "修复分享率删种在种子尚未下载完成时按瞬时比值误删，H&R 与普通删种均改为仅对已完成种子生效。",

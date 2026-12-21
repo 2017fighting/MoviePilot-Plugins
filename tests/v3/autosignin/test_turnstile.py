@@ -274,8 +274,9 @@ def test_coded_failure_message_is_classified_as_solve_service_error():
     content = build_notification_content("2026-12-01", "签到",
                                          [SiteResult("测试站", message, False, False, "queue_full")],
                                          1, [1], [1])
-    titles = [block.title or "" for block in content.blocks[3:-1]]
-    assert titles == ["解盾服务异常"]
+    assert [block.title for block in content.blocks] == ["登录或访问失败 · 1"]
+    # 站点 1 在本次重试列表里，分组行带 ↻ 标记。
+    assert content.blocks[0].text == "解盾服务异常：测试站 ↻"
 
 
 def test_explicit_render_prefers_signin_widget_over_login_widget():
