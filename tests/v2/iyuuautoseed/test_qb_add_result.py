@@ -2,6 +2,7 @@
 
 import hashlib
 import time
+from collections import UserList
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -344,6 +345,62 @@ def test_existing_task_without_seed_label_is_left_alone(reseed):
     getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv")
 
     assert reseed.plugin._recheck_torrents.get("QB", []) == []
+
+
+@pytest.mark.parametrize("labels, tags, skipverify", [
+    ("已整理,辅种", "已整理,电影", False),
+    ("已整理,辅种", "辅种", False),
+    ("归档,保种", "归档", False),
+    ("已整理,辅种", "已整理,辅种", True),
+])
+def test_adopt_respects_all_labels_and_manual_start(reseed, labels, tags, skipverify):
+    """部分标签命中或跳检后要求手动开始时，后续轮询也不得校验或启动。"""
+    plugin, service = reseed.plugin, reseed.service
+    plugin._labelsafterseed = labels
+    plugin._skipverify = skipverify
+    plugin._auto_start = False
+    plugin._auto_rechecked = set()
+    torrent = {"hash": SEED_HASH, "tags": tags, "state": "stoppedDL", "progress": 0}
+    service.instance.get_torrents.return_value = ([torrent], False)
+
+    getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, service, "/data", "tv")
+    plugin.check_recheck_service(service)
+    torrent.update(state="stoppedUP", progress=1)
+    plugin.check_recheck_service(service)
+
+    service.instance.get_torrents.assert_called_once_with(ids=[SEED_HASH])
+    service.instance.recheck_torrents.assert_not_called()
+    service.instance.start_torrents.assert_not_called()
+
+
+@pytest.mark.parametrize("skipverify, auto_start", [(False, False), (True, True)])
+def test_adopt_accepts_all_labels_with_extra_site_tag(reseed, skipverify, auto_start):
+    """标签顺序、空格和额外站点标签不影响正常补登。"""
+    plugin, service = reseed.plugin, reseed.service
+    plugin._labelsafterseed = "已整理, 辅种"
+    plugin._skipverify = skipverify
+    plugin._auto_start = auto_start
+    torrent = {"hash": SEED_HASH, "tags": "辅种, 站点A, 已整理", "state": "stoppedDL"}
+    service.instance.get_torrents.return_value = ([torrent], False)
+
+    getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, service, "/data", "tv")
+
+    assert plugin._recheck_torrents["QB"] == [SEED_HASH]
+
+
+@pytest.mark.parametrize("tags, expected", [(["已整理"], []), ([" 辅种", "已整理"], [SEED_HASH])])
+def test_transmission_adoption_ignores_qb_skipverify(reseed, tags, expected):
+    """Transmission 同样要求完整标签，且不受仅限 qB 的跳检设置影响。"""
+    plugin = reseed.plugin
+    plugin._labelsafterseed = "已整理,辅种"
+    plugin._skipverify = True
+    plugin._auto_start = False
+    service = SimpleNamespace(type="transmission", name="TR")
+    torrent = SimpleNamespace(hashString=SEED_HASH, labels=tags, percent_done=0)
+
+    getattr(plugin, ADOPT)(service, torrent)
+
+    assert plugin._recheck_torrents.get("TR", []) == expected
 
 
 def test_existing_seeding_task_is_not_adopted(reseed):
@@ -867,6 +924,52 @@ def test_incomplete_torrent_is_still_skipped(reseed, monkeypatch):
     """只勾选部分文件的任务照旧排除：qB 的 completed 只算勾选字节，total_size 是全部文件。"""
     assert _entered_hashes(reseed.plugin, reseed.service,
                            [_completed(SEED_HASH, completed=999)], monkeypatch) == []
+
+
+@pytest.mark.parametrize("repacked", [False, True], ids=["target", "site"])
+@pytest.mark.parametrize("failure", [
+    ([], True), (None, False), ([{"hash": SEED_HASH}], True), TimeoutError(), None,
+], ids=["error", "no-list", "partial", "timeout", "no-response"])
+def test_duplicate_query_failure_skips_only_this_attempt(reseed, repacked, failure):
+    """两次查重都须区分查询失败和查无任务，失败不写缓存也不归责站点。"""
+    plugin, service = reseed.plugin, reseed.service
+    client = service.instance
+    if repacked:
+        reseed.torrent.download_torrent.return_value = (None, OTHER_CONTENT, "", [], "")
+    # 站点重打包的候选先按目标 hash 查重，取种后再查实际 hash。
+    client.get_torrents.side_effect = [([], False), failure] if repacked else [failure]
+    assert getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, service, "/data", "tv") is False
+    client.get_torrents.assert_called_with(ids=[OTHER_HASH if repacked else SEED_HASH])
+    client.add_torrent.assert_not_called()
+    assert reseed.torrent.download_torrent.call_count == int(repacked)
+    assert plugin._skip_reasons == {"下载器查重失败": 1}
+    assert not plugin._success_caches and not plugin._error_caches and not plugin._permanent_error_caches
+    assert not plugin._site_fail_streak and not plugin._recheck_torrents
+    assert plugin.fail == plugin.exist == 0
+    if not repacked:
+        assert not plugin._site_round_counts
+        reseed.request.return_value.post_res.assert_not_called()
+
+    client.get_torrents.side_effect = None
+    client.get_torrents.return_value = ([], False)
+    assert getattr(plugin, DOWNLOAD_TORRENT)(reseed.seed, service, "/data", "tv") is True
+    client.add_torrent.assert_called_once()
+
+
+@pytest.mark.parametrize("result", [[], (UserList(), False)])
+def test_duplicate_lookup_accepts_list_responses(reseed, result):
+    """兼容旧版列表返回值和 qB 客户端使用的 UserList。"""
+    reseed.service.instance.get_torrents.return_value = result
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv") is True
+
+
+def test_missing_target_hash_never_queries_downloader_or_site(reseed):
+    """缺少目标哈希时，在查询下载器和申请下载地址前退出。"""
+    reseed.seed.pop("info_hash")
+    assert getattr(reseed.plugin, DOWNLOAD_TORRENT)(reseed.seed, reseed.service, "/data", "tv") is False
+    reseed.service.instance.get_torrents.assert_not_called()
+    reseed.request.return_value.post_res.assert_not_called()
+    reseed.service.instance.add_torrent.assert_not_called()
 
 
 def test_site_hash_already_in_downloader_caches_target(reseed):

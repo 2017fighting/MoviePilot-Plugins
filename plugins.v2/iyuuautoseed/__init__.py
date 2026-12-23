@@ -3,7 +3,9 @@ import gzip
 import hashlib
 import os
 import re
+import stat
 import time
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from threading import Event
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -46,7 +48,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.39"
+    plugin_version = "2.42"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -1745,8 +1747,6 @@ class IYUUAutoSeed(_PluginBase):
             text += f"\n站点取种被拒或链接获取失败：{names}（请检查站点 Cookie、apikey 与下载链接配置）"
         if self._iyuu_aborted:
             reasons = {
-                "empty": "本轮 IYUU 未返回可辅种数据或无权限（官方语义视为错误），下一轮重试；"
-                         "账号确实没有可辅种数据可忽略本条，否则请检查站点绑定与上报范围",
                 "auth": "本轮因 IYUU 鉴权失败中止，请检查插件内的 IYUU 令牌",
                 "api": "本轮因 IYUU 接口异常中止，下一轮会重试",
                 "soft": "本轮因 IYUU 接口连续抖动超过容忍次数（2 次）中止，下一轮会重试",
@@ -1800,24 +1800,34 @@ class IYUUAutoSeed(_PluginBase):
         # 需要检查的种子
         downloader = service.name
         downloader_obj = service.instance
-        recheck_torrents = self._recheck_torrents.get(downloader) or []
-        if not recheck_torrents:
+        pending = self._recheck_torrents.get(downloader)
+        if not pending:
             return
         logger.info(f"开始检查下载器 {downloader} 的校验任务 ...")
-        # 获取下载器中的种子状态
-        torrents, _ = downloader_obj.get_torrents(ids=recheck_torrents)
+        # 辅种仍可能并行追加任务，本轮只查询和更新取到的这段队列。
+        queried = pending.copy()
+        torrents, error = downloader_obj.get_torrents(ids=queried)
+        if error or torrents is None:
+            logger.info(f"下载器 {downloader} 查询校验任务失败，将在下次继续查询 ...")
+            return
         if torrents:
+            queried_hashes = set(queried)
             can_seeding_torrents = []
-            already_seeding_torrents = []
+            finished = set()
             need_recheck_torrents = []
             for torrent in torrents:
                 # 获取种子hash
                 hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
+                if hash_str not in queried_hashes:
+                    continue
                 if self.__can_seeding(torrent=torrent, dl_type=service.type):
+                    # 暂停做种也可能只完成了勾选的文件。未确认整种完整时留队，不按已做种出队。
+                    if service.type == "qbittorrent" and not self.__qb_recheck_complete(torrent, downloader_obj):
+                        continue
                     can_seeding_torrents.append(hash_str)
                 elif self.__is_seeding(torrent=torrent, dl_type=service.type):
                     # 已在做种，无需再校验或开始，出队避免队列只增不减
-                    already_seeding_torrents.append(hash_str)
+                    finished.add(hash_str)
                 elif (service.type == "qbittorrent"
                       and torrent.get("state") in ("stoppedDL", "pausedDL")
                       and not torrent.get("progress")
@@ -1828,23 +1838,32 @@ class IYUUAutoSeed(_PluginBase):
                     need_recheck_torrents.append(hash_str)
             if can_seeding_torrents:
                 logger.info(f"共 {len(can_seeding_torrents)} 个任务校验完成，开始辅种 ...")
-                # 开始任务
-                downloader_obj.start_torrents(ids=can_seeding_torrents)
-            if can_seeding_torrents or already_seeding_torrents:
-                # 去除已经处理过的种子
-                self._recheck_torrents[downloader] = list(
-                    set(recheck_torrents).difference(
-                        set(can_seeding_torrents) | set(already_seeding_torrents)))
+                if downloader_obj.start_torrents(ids=can_seeding_torrents) is False:
+                    logger.warning(f"下载器 {downloader} 启动辅种失败，将在下次重试")
+                else:
+                    finished.update(can_seeding_torrents)
+            if finished:
+                pending[:len(queried)] = [h for h in queried if h not in finished]
             if need_recheck_torrents:
                 logger.info(f"共 {len(need_recheck_torrents)} 个任务未校验，自动补发校验 ...")
-                self._auto_rechecked.update(need_recheck_torrents)
-                downloader_obj.recheck_torrents(ids=need_recheck_torrents)
-        elif torrents is None:
-            logger.info(f"下载器 {downloader} 查询校验任务失败，将在下次继续查询 ...")
-            return
+                if downloader_obj.recheck_torrents(ids=need_recheck_torrents) is False:
+                    logger.warning(f"下载器 {downloader} 补发校验失败，将在下次重试")
+                else:
+                    self._auto_rechecked.update(need_recheck_torrents)
         else:
-            logger.info(f"下载器 {downloader} 中没有需要检查的校验任务，清空待处理列表 ...")
-            self._recheck_torrents[downloader] = []
+            logger.info(f"下载器 {downloader} 中已不存在本轮查询的校验任务，移出队列 ...")
+            del pending[:len(queried)]
+
+    @staticmethod
+    def __local_content_exists(path: str) -> Optional[bool]:
+        """只把明确的路径不存在判为缺失。无权访问、I/O 异常和符号链接均不作判断。"""
+        try:
+            mode = os.stat(path, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return None
+        return True if stat.S_ISREG(mode) or stat.S_ISDIR(mode) else None
 
     def __clean_dead_cross_seeds(self):
         """
@@ -1852,8 +1871,8 @@ class IYUUAutoSeed(_PluginBase):
         背景：辅种沿用原种保存路径共享文件，原种被其它插件/手动连文件删除后，
         辅种可能长期停留在 stalledUP（无 peer 读盘故 qB 不报 missingFiles）或 stoppedDL，
         校验队列只关注 progress/state 不查盘，无法发现此类死种，导致堆积与虚假做种数。
-        安全边界：仅处理带辅种标签、添加超过保护期（默认6h、可配置，覆盖校验窗口与重启自愈）且
-        本地 stat 确认文件缺失的任务；删除保留文件（共享文件可能仍被其它任务使用）。
+        仅清理超过保护期、完整匹配辅种标签且同目录仍有其他可见辅种的缺失任务。
+        若下载路径未挂载或整目录不可见，保留任务；删除请求始终保留文件。
         注意：不可用 recheck 代替查盘——暂停态 recheck 缺文件仅转 stoppedDL，
         运行态 recheck 会触发重新下载。
         """
@@ -1863,31 +1882,54 @@ class IYUUAutoSeed(_PluginBase):
         if not seed_labels:
             return
         protect_seconds = float(self._dead_protect_hours or 6) * 3600
-        now = time.time()
+        cutoff = time.time() - protect_seconds
         services = self.service_infos
         if not services:
             return
         for service in services.values():
             downloader_obj = service.instance
-            if not downloader_obj:
+            # 仅 qB 提供这里依赖的 content_path 和 added_on。
+            if service.type != "qbittorrent" or not downloader_obj:
                 continue
-            torrents, _ = downloader_obj.get_torrents(tags=list(seed_labels))
-            if not torrents:
+            torrents, error = downloader_obj.get_torrents(tags=list(seed_labels))
+            if error or not torrents:
                 continue
-            dead_ids = []
+            visible_by_dir = {}
+            missing = {}
             for torrent in torrents:
-                labels = set(self.__get_label(torrent=torrent, dl_type=service.type) or [])
-                if not labels.intersection(seed_labels):
+                if not seed_labels.issubset(self.__get_label(torrent=torrent, dl_type=service.type)):
                     continue
-                added_on = torrent.get("added_on") or 0
-                if now - added_on < protect_seconds:
+                path = torrent.get("content_path")
+                if not isinstance(path, str) or not os.path.isabs(path):
                     continue
-                content_path = torrent.get("content_path") or ""
-                if content_path and not os.path.exists(content_path):
-                    dead_ids.append(self.__get_hash(torrent=torrent, dl_type=service.type))
+                exists = self.__local_content_exists(path)
+                if exists:
+                    visible_by_dir[os.path.dirname(path)] = path
+                if exists is not False:
+                    continue
+                if torrent.get("state") not in ("stalledUP", "stoppedUP", "pausedUP",
+                                                 "stoppedDL", "pausedDL", "missingFiles"):
+                    continue
+                added_on = torrent.get("added_on")
+                if type(added_on) not in (int, float) or not 0 < added_on <= cutoff:
+                    continue
+                torrent_hash = torrent.get("hash")
+                if isinstance(torrent_hash, str) and re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", torrent_hash):
+                    missing[torrent_hash] = path
+
+            # 挂载掉线后空挂载点仍可能存在。删除前复核目标缺失且同目录仍有可见内容。
+            dead_ids = []
+            for tid, path in missing.items():
+                sibling = visible_by_dir.get(os.path.dirname(path))
+                if sibling and self.__local_content_exists(path) is False and self.__local_content_exists(sibling):
+                    dead_ids.append(tid)
+            if len(dead_ids) < len(missing):
+                logger.warning(f"下载器 {service.name} 无法确认本地文件缺失，保留 {len(missing) - len(dead_ids)} 个任务")
             if dead_ids:
-                downloader_obj.delete_torrents(delete_file=False, ids=dead_ids)
-                logger.info(f"清理本地文件缺失的死辅种 {len(dead_ids)} 个（保留文件）：{dead_ids}")
+                if downloader_obj.delete_torrents(delete_file=False, ids=dead_ids):
+                    logger.info(f"已提交清理死辅种请求 {len(dead_ids)} 个（保留文件）")
+                else:
+                    logger.warning(f"下载器 {service.name} 清理死辅种请求失败，共 {len(dead_ids)} 个任务")
 
     def __iyuu_recoverable(self, code: Optional[Union[int, str]], msg: Optional[str]) -> bool:
         """
@@ -1949,11 +1991,8 @@ class IYUUAutoSeed(_PluginBase):
             elif code == 0:
                 logger.warning(f"当前种子列表没有可辅种的站点：{msg}")
             elif code == 404:
-                # IYUU 官方 SDK 只认 code==0，业务 404 同样是错误；这里保留中止语义，
-                # 只把原因说清楚，不再笼统称为“接口异常”
-                logger.error(f"IYUU 未返回可辅种数据或无权限，本轮中止（官方语义视为错误）：{msg}")
-                self._iyuu_aborted = True
-                self._abort_reason = "empty"
+                # 业务 404 只表示本批 hash 未查到可辅种数据，50/批后空批次常见
+                logger.info(f"本批未查询到可辅种数据，跳过该批继续：{msg}")
             elif self.__iyuu_recoverable(code, msg):
                 # 时间戳过期与读超时属于可恢复抖动：跳过本批，下一批继续
                 pass
@@ -2078,25 +2117,21 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as e:
             logger.error(f"保存辅种历史失败：{e}")
 
-    def __hash_in_downloader(self, service: ServiceInfo, torrent_hash: str) -> bool:
+    def __lookup_torrents(self, service: ServiceInfo, torrent_hash: str) -> Optional[Sequence]:
         """
-        按站点种子自身的 hash 查询下载器，判断是否已经添加过
-
-        站点种子 hash 与目标不同时，目标 hash 的检查查不到它，不额外确认就会每轮重复提交。
-
-        :param service: 下载器服务
-        :param torrent_hash: 站点种子计算出的 info_hash
-        :return: 下载器中存在同 hash 任务时为 True
+        按哈希查重。空列表表示确认不存在，None 表示查询失败，仅跳过本次候选。
         """
-        if not torrent_hash:
-            return False
         try:
             result = service.instance.get_torrents(ids=[torrent_hash])
-            torrents = result[0] if isinstance(result, tuple) else result
-            return bool(torrents)
+            # 兼容直接返回任务列表的旧宿主。qB 的 TorrentInfoList 继承自 UserList。
+            torrents, error = result if isinstance(result, tuple) else (result, False)
+            if not error and isinstance(torrents, Sequence) and not isinstance(torrents, (str, bytes)):
+                return torrents
         except Exception as exc:
-            logger.debug(f"{service.name} 查询种子 {torrent_hash} 失败：{type(exc).__name__}")
-            return False
+            logger.debug(f"{service.name} 查询种子异常：{type(exc).__name__}")
+        self.__skip("下载器查重失败")
+        logger.warning(f"{service.name} 查重失败，本轮跳过种子 {torrent_hash}")
+        return None
 
     def __download(self, service: ServiceInfo, content: bytes,
                    save_path: str, save_category: str, site_name: str) -> Tuple[Optional[str], bool]:
@@ -2256,9 +2291,15 @@ class IYUUAutoSeed(_PluginBase):
             logger.debug(f"{site_info.get('name')} 本轮已判定不可用，跳过剩余候选 ...")
             return False
         self.realtotal += 1
-        # 查询hash值是否已经在下载器中
+        target_hash = str(seed.get("info_hash") or "").strip().lower()
+        if not target_hash:
+            self.fail += 1
+            logger.warning(f"{site_info.get('name')} 缺少目标 info_hash，跳过取种")
+            return False
         downloader_obj = service.instance
-        torrent_info, _ = downloader_obj.get_torrents(ids=[seed.get("info_hash")])
+        torrent_info = self.__lookup_torrents(service, target_hash)
+        if torrent_info is None:
+            return False
         if torrent_info:
             logger.info(f"{seed.get('info_hash')} 已在下载器中，跳过 ...")
             self.exist += 1
@@ -2310,12 +2351,6 @@ class IYUUAutoSeed(_PluginBase):
             return False
         # 详情页可能返回多条候选，逐个下载并校验 info_hash，只有一致才继续添加
         candidate_urls = torrent_url if isinstance(torrent_url, list) else [torrent_url]
-        target_hash = str(seed.get("info_hash") or "").lower()
-        if not target_hash:
-            # 没有目标 hash 就无法校验候选，宁可不添加
-            self.fail += 1
-            logger.warning(f"{site_info.get('name')} 缺少目标 info_hash，跳过取种")
-            return False
         content, error_msg, magnet_only = None, "", False
         fallback, fallback_hash, fallback_url = None, "", ""
         for index, candidate_url in enumerate(candidate_urls):
@@ -2343,7 +2378,10 @@ class IYUUAutoSeed(_PluginBase):
             error_msg = "候选种子与目标 info_hash 不一致"
         if not content and fallback:
             # 目标 hash 查不到，但同内容种子可能已按站点 hash 加过；再查一次避免每轮重复提交
-            if self.__hash_in_downloader(service, fallback_hash):
+            existing = self.__lookup_torrents(service, fallback_hash)
+            if existing is None:
+                return False
+            if existing:
                 logger.info(f"{site_info.get('name')} 站点种子 {fallback_hash} 已在下载器中，跳过重复添加 "
                             f"{self.__failure_context(seed, fallback_url)}")
                 self.exist += 1
@@ -2449,8 +2487,11 @@ class IYUUAutoSeed(_PluginBase):
     def __adopt_recheck_torrents(self, service: ServiceInfo, torrent: Any):
         """
         把此前已添加但未纳入校验轮询的辅种任务补回校验队列。
-        仅按辅种标签认领，不触碰用户自行暂停的普通任务。
+        必须匹配全部配置的辅种标签，避免仅凭“已整理”等通用标签认领普通任务。
         """
+        # 与新增任务保持一致，qB 跳过校验且要求手动开始时不补登。
+        if service.type == "qbittorrent" and self._skipverify and not self._auto_start:
+            return
         try:
             hash_str = self.__get_hash(torrent=torrent, dl_type=service.type)
             if not hash_str:
@@ -2460,7 +2501,8 @@ class IYUUAutoSeed(_PluginBase):
             seed_labels = {label.strip() for label in (self._labelsafterseed or "").split(",") if label.strip()}
             if not seed_labels:
                 return
-            if not seed_labels.intersection(self.__get_label(torrent=torrent, dl_type=service.type)):
+            labels = self.__get_label(torrent=torrent, dl_type=service.type)
+            if not seed_labels.issubset(label.strip() for label in labels):
                 return
             if self.__is_seeding(torrent=torrent, dl_type=service.type):
                 return
@@ -2502,6 +2544,29 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as e:
             logger.warning(f"获取种子分类失败：{e}")
             return []
+
+    @staticmethod
+    def __qb_recheck_complete(torrent: Any, downloader: Any) -> bool:
+        """启动前确认整种完整，不能只看勾选文件的进度或网络可用性。"""
+        if torrent.get("progress") != 1 or torrent.get("amount_left") != 0:
+            return False
+        if "pieces_num" in torrent or "pieces_have" in torrent:
+            pieces = torrent.get("pieces_num")
+            return isinstance(pieces, int) and pieces > 0 and torrent.get("pieces_have") == pieces
+
+        # 旧版 qB 不返回分片数。填充文件计入 total_size 但不计入 completed，
+        # 仅在字节数有差异时查询实际文件，避免误拦带填充的完整种子。
+        total, completed = torrent.get("total_size"), torrent.get("completed")
+        if not isinstance(total, int) or not isinstance(completed, int) or not 0 < completed <= total:
+            return False
+        if completed == total:
+            return True
+        try:
+            files = downloader.get_files(torrent["hash"])
+            return bool(files) and all(file.get("progress") == 1 for file in files)
+        except Exception as err:
+            logger.warning(f"核对辅种文件进度失败，将在下次重试：{err}")
+            return False
 
     @staticmethod
     def __can_seeding(torrent: Any, dl_type: str):
